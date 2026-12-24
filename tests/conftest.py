@@ -27,7 +27,8 @@ def cfg(tmp_path, monkeypatch):
     c = load_config(env_file=tmp_path / "none.env", data_dir=tmp_path / "data")
     groups = {g: FAST for g in c.get("rate_limits")}
     return c.with_overrides({"rate_limits": groups, "http.max_retries": 2, "http.backoff_base_seconds": 0,
-                             "storage.min_free_gb": 0, "apis.data.page_size": 3})
+                             "storage.min_free_gb": 0, "apis.data.page_size": 3,
+                             "apis.data.positions_page_size": 3})
 
 
 @pytest.fixture

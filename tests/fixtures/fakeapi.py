@@ -59,6 +59,7 @@ class FakeExchange:
         self.calls: list[tuple[str, dict]] = []
         self.rpc_calls: list[tuple[str, list]] = []
         self.fail_plan: dict[str, list[int]] = defaultdict(list)   # 路径 -> 第几次请求返回 500
+        self.positions_heavy: tuple[int, int] | None = None        # (起始偏移, 每页上限)：更深、更大的页返回 503
         self.hits: dict[str, int] = defaultdict(int)
         self.rpc_fail_hosts: set[str] = set()
         self.official_overrides: dict[str, Decimal] = {}
@@ -291,6 +292,11 @@ class FakeExchange:
             want_closed = q.get("status") == "CLOSED"
             rows = [p for p in self.official_positions() if (p["status"] == "CLOSED") == want_closed]
             rows.sort(key=lambda p: -p["total_pnl"])
+            if self.positions_heavy is not None:      # 真实接口：每页行数越多查询越久，超过服务端超时就返回 503
+                cur = q.get("cursor")                  # 游标里带着每页行数，带游标时 limit 参数不起作用
+                off, limit = (int(x) for x in cur.split(":")) if cur else (0, int(q.get("limit") or 100))
+                if off >= self.positions_heavy[0] and limit > self.positions_heavy[1]:
+                    return httpx.Response(503, text="upstream request timeout")
             return self._paged(rows, q)
         if url.path == "/v2/user-stats":
             return httpx.Response(200, json={"data": self.user_stats() if q.get("user") == self.wallet else None})

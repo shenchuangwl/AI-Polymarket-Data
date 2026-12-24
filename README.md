@@ -248,6 +248,7 @@ pm-data --config my.yaml schedule --loop      # 一直运行，每 30 秒检查�
 | `storage.duckdb_memory_limit` | `1GB` | DuckDB 的内存上限；内存紧张时调小 |
 | `storage.ledger_batch_markets` | `500` | 账本每批处理的市场数（不把整个钱包一次读进内存） |
 | `storage.min_free_gb` | `5` | 剩余磁盘空间低于这个数就停止写入 |
+| `apis.data.positions_page_size` | `500` | `/v2/positions` 每页行数；持仓极多的钱包出现 503 时调小 |
 | `chain.rpc_urls` | 两个免密钥公共节点 | 回执和日志依次尝试 |
 | `chain.api_gaps` | 两段 | 官方成交接口已知的空洞（时间和区块范围），发现新的就加在这里 |
 | `chain.cash_check.tolerance_usdc` | `0.05` | 现金余额核对的容差 |
@@ -298,6 +299,7 @@ reconcile：与官方逐市场 total_pnl 对账，差额最大的市场用链上
 | `/v2/activity` 的 `TIP`（用户之间的直接转账）默认不返回 | 在 `type` 里写明全部 18 种类型；`TIP` 按资金进出入账，不算盈亏 |
 | 完全相同的多笔成交分到两页时容易被当成重复 | 按时间戳整组入库，同一秒的行到齐后再编号 |
 | `/v2/positions` 的 `CLOSED` 默认按盈亏从高到低排序 | 读完所有页再计算 |
+| `/v2/positions` 的查询耗时随每页行数增加：超大钱包每页 1000 行会超过服务端超时，返回 503；游标里带着每页行数，中途改不了 | 持仓每页取 500 行；某一页重试后仍是 503，就把行数减半、从第一页重新翻（最低 50 行） |
 | Gamma 的 `condition_ids` 用逗号连成一个会返回空列表（状态码仍是 200）；不写 `limit` 只返回 20 个 | 每个编号写一次参数，写明 `limit=50`，核对返回内容 |
 
 ### 两个成交接口合起来用
@@ -521,6 +523,7 @@ python3 -m venv .venv
 |---|---|
 | `doctor` 报“必需的接口不可用”，退出码 3 | 网络或代理问题。检查 `HTTPS_PROXY`；确认能访问 `data-api.polymarket.com` |
 | `接口不可用（HTTP 429）` | 触发限速。工具会按 `Retry-After` 等待并重试；仍然失败就稍后重新执行，会从断点继续 |
+| 持仓接口反复 `HTTP 503`，拉取很慢或以退出码 3 结束 | 这个钱包的持仓太多，单页查询超过了服务端超时。工具会自动把每页行数减半后重翻；也可以在配置里直接调小 `apis.data.positions_page_size`。同时在跑别的大钱包时更容易出现，错开执行 |
 | `现金余额核对 unavailable` | 公共节点暂时查不到历史余额。稍后重试，或设置 `POLYGON_RPC_URL` 用自己的归档节点 |
 | `磁盘空间不足` | 剩余空间低于 `storage.min_free_gb`。删掉核对完的钱包的 `data/raw/<钱包>/`，或换一个 `--data-dir` |
 | `markets` 报缺少元数据，退出码 4 | Gamma 查不到这些条件编号。重试一次；仍然缺就查看 `anomalies_full.csv`，这些市场的旧合约吃单卖出手续费会标 `unknown` |

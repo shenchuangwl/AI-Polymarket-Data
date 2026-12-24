@@ -8,6 +8,8 @@ apis:
   data:
     base_url: "https://data-api.polymarket.com"
     page_size: 1000            # 接口上限
+    positions_page_size: 500   # /v2/positions 每页行数：超大钱包每页 1000 行会超过服务端超时（返回 503）
+    positions_min_page_size: 50   # 某一页一直 503 时每页行数逐次减半、从头重翻，最低降到这里
     holders_pnl_limit: 100     # include_pnl=true 时的上限
     trade_filter_amount: "0.000001"   # filter_type=TOKENS 的最小值；默认 0.01 会隐去小额成交，传 0 也一样
     active_end_lag_seconds: 600        # 钱包仍在交易时，两个成交接口共用的 end = 现在 - 10 分钟

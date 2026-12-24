@@ -77,8 +77,7 @@ def test_positions_all_pages_and_resume_from_failed_page(cfg):
         ex.trade(T0 + 20 + i, c, 1, "BUY", 5, "0.4")
         ex.redeem(T0 + 900 + i, c, 0, 5, 5)                       # 一侧平掉（CLOSED），另一侧留着（OPEN）
     e = make_env(cfg, ex)
-    e.cfg = cfg.with_overrides({"apis.data.page_size": 2})
-    e.data.page_size = 2
+    e.data.positions_page_size = 2
     ex.fail_plan["/v2/positions"] = [2, 3, 4]                      # OPEN 的第二页失败
     with pytest.raises(HttpError):
         e.data.positions(ex.wallet, "OPEN", snapshot="snap1")
@@ -90,4 +89,58 @@ def test_positions_all_pages_and_resume_from_failed_page(cfg):
     assert resumed[0].get("cursor") == "2:2" and len(resumed) == 1               # 只重取失败的那一页
     assert e.storage.count("api_positions", "status_query LIKE '_staging%'") == 0
     assert len(e.data.positions(ex.wallet, "CLOSED", snapshot="snap1")) == 3
+    e.storage.close()
+
+
+def _many_open_positions(n: int) -> FakeExchange:
+    ex = FakeExchange()
+    for i in range(n):
+        c = ex.market(i + 1, f"btc-updown-5m-{1780000200 + 300 * i}", closed=False)
+        ex.trade(T0 + 10 + i, c, 0, "BUY", 5, "0.5")
+    return ex
+
+
+def test_positions_have_their_own_page_size(cfg):
+    """超大钱包的持仓页在每页 1000 行时会超过服务端超时（实测 503）：持仓单独用较小的每页行数。"""
+    from pm_data.config import load_config
+    default = load_config(env_file=cfg.data_dir / "none.env", data_dir=cfg.data_dir)
+    assert int(default.get("apis.data.positions_page_size")) == 500
+    assert int(default.get("apis.data.positions_min_page_size")) == 50
+    ex = _many_open_positions(3)
+    e = make_env(cfg.with_overrides({"apis.data.page_size": 7, "apis.data.positions_page_size": 2}), ex)
+    assert len(e.data.positions(ex.wallet, "OPEN", snapshot="s1")) == 3
+    assert [q["limit"] for p, q in ex.calls if p == "/v2/positions" and "cursor" not in q] == ["2"]
+    e.storage.close()
+
+
+def test_positions_page_too_heavy_restarts_with_smaller_pages(cfg):
+    """某一页重试用完仍是 503：游标里带着每页行数，改不了，所以从第一页用一半的行数重新翻；已暂存的行不重复入库。"""
+    ex = _many_open_positions(7)
+    ex.positions_heavy = (4, 2)                    # 偏移 4 之后，每页超过 2 行就超时
+    e = make_env(cfg.with_overrides({"apis.data.positions_page_size": 4, "apis.data.positions_min_page_size": 1}), ex)
+    rows = e.data.positions(ex.wallet, "OPEN", snapshot="s1")
+    assert len(rows) == 7 and len({r["token_id"] for r in rows}) == 7
+    assert e.storage.count("api_positions", "status_query = 'OPEN'") == 7
+    assert e.storage.count("api_positions", "status_query LIKE '_staging%'") == 0
+    first_pages = [q["limit"] for p, q in ex.calls if p == "/v2/positions" and "cursor" not in q]
+    assert first_pages == ["4", "2"]                # 先按 4 行翻，第二页超时后改成 2 行从头翻
+    e.storage.close()
+
+    ex2 = _many_open_positions(7)                   # 不入库的调用（筛选的快速筛）走同一套逻辑
+    ex2.positions_heavy = (4, 2)
+    e2 = make_env(cfg.with_overrides({"apis.data.positions_page_size": 4, "apis.data.positions_min_page_size": 1}), ex2)
+    assert len(e2.data.positions(ex2.wallet, "OPEN", store=False)) == 7
+    e2.storage.close()
+
+
+def test_positions_page_still_failing_at_minimum_size_raises(cfg):
+    """已经降到下限还是 503：照常报错，不能当成取完；出错的页留在请求记录里，下次从它续传。"""
+    ex = _many_open_positions(7)
+    ex.positions_heavy = (4, 0)                    # 偏移 4 之后任何页都超时
+    e = make_env(cfg.with_overrides({"apis.data.positions_page_size": 4, "apis.data.positions_min_page_size": 2}), ex)
+    with pytest.raises(HttpError) as err:
+        e.data.positions(ex.wallet, "OPEN", snapshot="s1")
+    assert err.value.status_code == 503
+    assert e.storage.count("api_positions", "status_query = 'OPEN'") == 0          # 没取完：不替换
+    assert [q["limit"] for p, q in ex.calls if p == "/v2/positions" and "cursor" not in q] == ["4", "2"]
     e.storage.close()

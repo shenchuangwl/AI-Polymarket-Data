@@ -19,7 +19,7 @@ from typing import Any, Iterator
 
 from pm_data.clean import UNKNOWN_OUTCOME_INDEX, dec, is_combo, row_key, unix
 from pm_data.config import Config
-from pm_data.http import ApiClient, Endpoint
+from pm_data.http import ApiClient, Endpoint, HttpError
 from pm_data.incremental import FeedResult, FeedSpec, FeedWalker, feed_counts, now_unix, resolve_since
 from pm_data.log import get_logger, log_event
 from pm_data.storage import Storage, to_json, utcnow_naive
@@ -109,6 +109,9 @@ class DataApiCollector:
         self.cfg, self.client, self.storage, self.run_id = cfg, client, storage, run_id
         self.base = str(cfg.get("apis.data.base_url"))
         self.page_size = int(cfg.get("apis.data.page_size", 1000))
+        # 持仓页的查询耗时随每页行数增加；超大钱包每页 1000 行会超过服务端超时（实测 503），所以单独设小一些
+        self.positions_page_size = int(cfg.get("apis.data.positions_page_size", 500))
+        self.positions_min_page_size = max(1, int(cfg.get("apis.data.positions_min_page_size", 50)))
         self.filter_amount = str(cfg.get("apis.data.trade_filter_amount", "0.000001"))
 
     def ep(self, path: str, group: str = "data_other") -> Endpoint:
@@ -167,7 +170,23 @@ class DataApiCollector:
 
     def positions(self, wallet: str, status: str, store: bool = True, snapshot: str | None = None) -> list[dict]:
         """/v2/positions 的全部页。status 取 OPEN 或 CLOSED。snapshot 给出时可从失败那一页的游标续传。
-        include_archived 不能与 CLOSED 同用（返回 400）。"""
+        include_archived 不能与 CLOSED 同用（返回 400）。
+
+        某一页重试用完仍是 503/504（查询超过服务端超时）时，把每页行数减半、从第一页重新翻：游标里带着
+        每页行数，带游标的请求改不了它。降到下限还不行就照常报错。"""
+        size = self.positions_page_size
+        while True:
+            try:
+                return self._positions(wallet, status, store, snapshot, size)
+            except HttpError as exc:
+                smaller = max(self.positions_min_page_size, size // 2)
+                if exc.status_code not in (503, 504) or smaller >= size:
+                    raise
+                log_event(log, "positions page too heavy, restarting with smaller pages", wallet=wallet,
+                          status_query=status, http_status=exc.status_code, page_size=size, next_page_size=smaller)
+                size = smaller
+
+    def _positions(self, wallet: str, status: str, store: bool, snapshot: str | None, size: int) -> list[dict]:
         staging = f"_staging_{status}"
         resume = bool(snapshot and store and self.storage is not None)
         if resume:   # 别的快照留下的暂存行不属于这一次
@@ -177,8 +196,9 @@ class DataApiCollector:
         params = {"user": wallet, "status": status}
         if status != "CLOSED":
             params["include_archived"] = True      # 已归档市场上的持仓也要（与 CLOSED 同用会返回 400）
-        for page in self.iter_pages("/v2/positions", params, "data_positions",
-                                    resume=resume, checkpoint={"_snapshot": snapshot} if resume else None):
+        # 断点按（快照、每页行数）分开记：换了行数之后不能接着用旧游标
+        for page in self.iter_pages("/v2/positions", params, "data_positions", page_size=size, resume=resume,
+                                    checkpoint={"_snapshot": snapshot, "_limit": size} if resume else None):
             pages += 1
             batch = []
             for p in page.items:
