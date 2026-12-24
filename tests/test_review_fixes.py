@@ -397,3 +397,40 @@ def test_last_trade_window_marks_only_idle_wallets_as_stopped(cfg, ex, monkeypat
     assert screening.resolve_as_of(app, ex.wallet, "last-trade") == (day_end, True, last)
     assert int(cfg.get("screen.stopped_after_days")) == 7
     e.storage.close()
+
+
+def test_screen_purges_each_wallet_before_fetching_the_next(monkeypatch, tmp_path, cfg, ex):
+    """筛选第二步：每算完一个钱包就删掉它的原始响应和明细表，再拉下一个（核心方案 D-7）；
+    查“疑似同一人”要用的充值、提现交易哈希在删除之前先取出来。原来是整轮结束后才一起删，磁盘会被占满。"""
+    import pm_data.cli as cli
+    import pm_data.screening as screening
+    from tests.test_cli_misc import patched_cli
+    a, b = "0x" + "a1" * 20, "0x" + "b2" * 20
+    cand = tmp_path / "c.txt"
+    cand.write_text(f"{a}\n{b}\n", encoding="utf-8")
+    calls: list[tuple] = []
+    seen_by_entity_check: list = []
+
+    def quick(app, w, *rest):
+        return {"wallet": w, "status": "passed_quick", "stage": "quick", "reason_codes": [], "trade_count": 10,
+                "window_profit": D(2 if w == a else 1)}
+
+    def full(app, w, preset_name, preset, q):
+        calls.append(("full", w))
+        return {**q, "stage": "full", "status": "rejected", "reason_codes": ["win_rate_below_min"]}
+
+    monkeypatch.setattr(screening, "quick_screen", quick)
+    monkeypatch.setattr(screening, "full_metrics", full)
+    monkeypatch.setattr(screening, "entity_txs",
+                        lambda app, w, max_txs=8: calls.append(("txs", w)) or [f"0xtx{w[-2:]}"], raising=False)
+    monkeypatch.setattr(screening, "purge_wallet", lambda app, w, keep_raw: calls.append(("purge", w)))
+    monkeypatch.setattr(screening, "entity_groups",
+                        lambda app, results: seen_by_entity_check.extend(
+                            (r["wallet"], r.get("_entity_txs")) for r in results) or {})
+    patched_cli(monkeypatch, ex)
+    data = tmp_path / "d"
+    assert cli.main(["--data-dir", str(data), "-q", "screen", "--candidates", str(cand)]) == 0
+    assert calls == [("full", a), ("txs", a), ("purge", a), ("full", b), ("txs", b), ("purge", b)]
+    assert seen_by_entity_check == [(a, ["0xtxa1"]), (b, ["0xtxb2"])]            # 删除之后仍然查得了
+    saved = json.loads(next((data / "screening").glob("*/screening.json")).read_text(encoding="utf-8"))
+    assert "_entity_txs" not in json.dumps(saved)                                  # 内部字段不写进输出

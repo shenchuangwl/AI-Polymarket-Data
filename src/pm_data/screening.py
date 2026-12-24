@@ -344,6 +344,13 @@ def purge_wallet(app, wallet: str, keep_raw: bool) -> None:
     app.storage.checkpoint()
 
 
+def entity_txs(app, wallet: str, max_txs: int = 8) -> list[str]:
+    """查“疑似同一人”要看的交易：这个钱包最早的几笔充值、提现。要在删掉它的明细表之前取出来。"""
+    return [x[0] for x in app.storage.rows(
+        "SELECT tx_hash FROM (SELECT tx_hash, MIN(ts) AS t FROM api_activity WHERE wallet = ? AND type IN "
+        "('DEPOSIT', 'WITHDRAWAL') GROUP BY 1) ORDER BY t, tx_hash LIMIT ?", [wallet, max_txs])]
+
+
 def entity_groups(app, results: list[dict], max_txs: int = 8) -> dict[str, str]:
     """疑似同一人的钱包：候选之间有互转，或共用同一个充值来源。发送方是零地址、交易所合约的不作为依据。
     返回 {钱包: 组号}。只检查已拉过全量的钱包的充值、提现交易；没有 ETHERSCAN_API_KEY 时不查全部代币互转。"""
@@ -356,9 +363,9 @@ def entity_groups(app, results: list[dict], max_txs: int = 8) -> dict[str, str]:
         if r.get("stage") != "full":
             continue
         w = r["wallet"]
-        txs = [x[0] for x in app.storage.rows(
-            "SELECT tx_hash FROM (SELECT tx_hash, MIN(ts) AS t FROM api_activity WHERE wallet = ? AND type IN "
-            "('DEPOSIT', 'WITHDRAWAL') GROUP BY 1) ORDER BY t, tx_hash LIMIT ?", [w, max_txs])]
+        txs = r.get("_entity_txs")          # 第二步里在删明细表之前取好的；没有（例如 --keep-raw）就现查
+        if txs is None:
+            txs = entity_txs(app, w, max_txs)
         for tx in txs:
             try:
                 rec = app.chain.receipt(tx)
@@ -566,6 +573,9 @@ def run_screen(app, args) -> int:
         by_wallet[w] = r
         done += 1
         selected += int(r["status"] == "selected")
+        if r.get("stage") == "full":        # 算完一个就删掉它的原始响应和明细表，再拉下一个；失败的留着，重跑时续传
+            r["_entity_txs"] = entity_txs(app, w)
+            purge_wallet(app, w, args.keep_raw)
     results = list(by_wallet.values())
     for r in results:
         if r["status"] in ("passed_quick", "needs_review_full"):   # 通过了快速筛但没有轮到拉全量
@@ -595,8 +605,7 @@ def run_screen(app, args) -> int:
     if not cfg.env("ETHERSCAN_API_KEY"):
         info["note"] = "没有 ETHERSCAN_API_KEY：只核对了充值、提现交易的对手方，没有查全部代币互转（token_transfers_unchecked）"
     for r in results:
-        if r.get("stage") == "full":
-            purge_wallet(app, r["wallet"], args.keep_raw)
+        r.pop("_entity_txs", None)
     if not args.keep_raw:
         shutil.rmtree(app.storage.raw_dir / "_screen" / app.run_id, ignore_errors=True)
     info["requests"] = app.client.requests_made
