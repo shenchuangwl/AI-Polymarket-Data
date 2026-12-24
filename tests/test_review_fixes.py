@@ -343,3 +343,38 @@ def test_api_gap_status_keeps_results_usable_but_listed(cfg, ex):
     rec = reconcile_wallet(e.storage, e.cfg, ex.wallet)
     assert rec["api_gap_markets"] == 1 and rec["in_scope"]["markets"] == 0
     e.storage.close()
+
+
+class _ScreenApp:
+    """筛选函数需要的最小上下文。"""
+    def __init__(self, e):
+        self.cfg, self.storage, self.client, self.data, self.gamma, self.chain = \
+            e.cfg, e.storage, e.client, e.data, e.gamma, e.chain
+
+
+def test_quick_screen_reads_positions_only_when_they_can_change_the_outcome(cfg, ex):
+    """快速筛：v2 用官方统计和每日曲线就够了，不读持仓；短周期预设要读持仓，但成交超过规模上限的钱包
+    （反正不会拉全量）直接标 too_large_for_full_history，不去翻它的上百页持仓。"""
+    from pm_data.screening import quick_screen
+    c = ex.market(1, "btc-updown-5m-1780000200")
+    ex.deposit(T0 + 1, 100)
+    for i in range(12):
+        ex.trade(T0 + 10 + i, c, 0, "BUY", 1, "0.5")
+    e = make_env(cfg, ex)
+    app = _ScreenApp(e)
+    presets = e.cfg.get("screen.presets")
+    ex.calls.clear()
+    r = quick_screen(app, ex.wallet, "v2", presets["v2"], None, None)
+    assert not [p for p, q in ex.calls if p == "/v2/positions"]
+    assert r["status"] == "rejected" and "too_few_trades" in r["reason_codes"]
+    ex.calls.clear()
+    r = quick_screen(app, ex.wallet, "crypto5m", presets["crypto5m"], None, None)
+    assert [p for p, q in ex.calls if p == "/v2/positions"]              # 短周期预设要按市场算窗口内盈利
+    assert r["status"] == "rejected" and "profit_below_min" in r["reason_codes"] and r["tf_markets"] == 1
+    small = e.cfg.with_overrides({"screen.max_fills_full": 5})           # 把规模上限调到比它的 12 笔还小
+    app.cfg = small
+    ex.calls.clear()
+    r = quick_screen(app, ex.wallet, "crypto5m", small.get("screen.presets")["crypto5m"], None, None)
+    assert not [p for p, q in ex.calls if p == "/v2/positions"]
+    assert r["status"] == "needs_review" and r["reason_codes"] == ["too_large_for_full_history"]
+    e.storage.close()

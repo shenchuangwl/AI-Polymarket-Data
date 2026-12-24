@@ -138,7 +138,17 @@ def quick_screen(app, wallet: str, preset_name: str, preset: dict, as_of: str | 
     out.update(as_of_ts=end, window_start_ts=start, window_days=days, stopped_trading=stopped, last_trade_ts=last)
     reasons: list[str] = []
     tf = preset.get("timeframe")
-    pos = _positions(app, wallet)
+    too_large = out["trade_count"] > int(cfg.get("screen.max_fills_full", 500000))
+    if tf and too_large:
+        # 超过规模上限的钱包不拉全量，结论只能是转人工：不去翻它的全部持仓（大户有上百页，是很重的查询）
+        out.update(status="needs_review", reason_codes=["too_large_for_full_history"])
+        return out
+    if tf and out["trade_count"] < int(preset.get("min_daily_trades", 10)):
+        out.update(status="rejected", reason_codes=["too_few_trades"])
+        return out
+    # 逐市场记录只在按周期筛选时需要（按市场算窗口内的盈利）；v2、v1 用官方统计和每日曲线就够了，
+    # 按市场统计的参考值在第二步由全量数据给出
+    pos = _positions(app, wallet) if tf else []
     by_market: dict[str, dict] = {}
     for p in pos:
         m = by_market.setdefault(p["condition_id"] or p["token_id"], {"pnl": D0, "slug": p["slug"],
@@ -149,7 +159,7 @@ def quick_screen(app, wallet: str, preset_name: str, preset: dict, as_of: str | 
         m["pnl"] += pnl
         if p["module"] == "neg_risk" and p["status"] == "CLOSED" and (p["total_pnl"] or D0) == 0:
             m["neg_zero"] = True
-    out["positions_markets"] = len(by_market)
+    out["positions_markets"] = len(by_market) if tf else None
     if any(m["neg_zero"] for m in by_market.values()):
         out["official_pnl_hint"] = "official_pnl_unreliable"      # 新一代合约上自行赎回的多结果市场，官方可能不记
     wins = [m["pnl"] for m in by_market.values() if m["pnl"] > 0]
@@ -200,11 +210,11 @@ def quick_screen(app, wallet: str, preset_name: str, preset: dict, as_of: str | 
         else:    # v1
             if out["trade_count"] < int(preset.get("min_trades", 30)):
                 reasons.append("too_few_trades")
-            if len(by_market) < int(preset.get("min_markets", 3)):
+            if int(out.get("official_markets") or 0) < int(preset.get("min_markets", 3)):
                 reasons.append("too_few_markets")
     if reasons:
         out.update(status="rejected", reason_codes=reasons)
-    elif out["trade_count"] > int(cfg.get("screen.max_fills_full", 500000)):
+    elif too_large:
         out.update(status="needs_review", reason_codes=["too_large_for_full_history"])
     else:
         out.update(status="passed_quick", reason_codes=[])
@@ -269,6 +279,11 @@ def full_metrics(app, wallet: str, preset_name: str, preset: dict, q: dict) -> d
         capital_efficiency=float(m["net_realized"] / (buy_cost / max(1, int(days)))) if buy_cost > 0 else None,
         daily_trades=(fills / days) if days else None)
     reasons = [r for r in q.get("reason_codes", []) if r == "official_pnl_unreliable"]
+    neg_zero = app.storage.count("api_positions", "wallet = ? AND module = 'neg_risk' AND status = 'CLOSED' AND "
+                                 "total_pnl = 0", [wallet])
+    if neg_zero and not reasons:
+        # 新一代合约上由钱包自己赎回的多结果市场，官方的 total_pnl 可能不记这笔赎回：结论转人工复核
+        reasons.append("official_pnl_unreliable")
     if not integ["complete"] and integ["status"] != "api_gap":
         out.update(status="needs_review", reason_codes=reasons + ["data_incomplete"])
         return out
