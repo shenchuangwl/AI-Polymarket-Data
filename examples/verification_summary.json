@@ -1,8 +1,8 @@
 {
   "wallet": "0x788f2cceaa0ff7d7039f1810a1659fe9efe4801b",
   "passed": true,
-  "started_at_utc": "2026-12-24T06:56:44+00:00",
-  "finished_at_utc": "2026-12-24T06:57:15+00:00",
+  "started_at_utc": "2026-12-24T07:56:36+00:00",
+  "finished_at_utc": "2026-12-24T07:57:49+00:00",
   "pm_data_version": "0.0.0",
   "python": "3.12.3",
   "platform": "Linux",
@@ -126,7 +126,7 @@
       "step": "6 字段",
       "check": "运行清单",
       "passed": true,
-      "detail": "20261224T065646Z-788f2cce.json"
+      "detail": "20261224T075641Z-788f2cce.json"
     },
     {
       "step": "7 流程",

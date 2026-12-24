@@ -68,7 +68,7 @@ pm-data doctor
 ```
 
 ```text
-pm-data 0.0.0 自检
+pm-data 1.0.0 自检
   [正常] Data API v2：HTTP 200
   [正常] Gamma：HTTP 200
   [正常] CLOB：HTTP 200

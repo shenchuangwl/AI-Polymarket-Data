@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-polymarket-data"
-version = "0.0.0"
+version = "1.0.0"
 description = "Polymarket 钱包数据的获取、校验、对账和筛选工具，只读，不交易。"
 readme = "README.md"
 license = "MIT"
