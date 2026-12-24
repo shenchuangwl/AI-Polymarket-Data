@@ -476,6 +476,8 @@ reconcile：与官方逐市场 total_pnl 对账，差额最大的市场用链上
 
 状态：`selected`、`needs_review`、`rejected`。原因代码包括 `too_few_trades`、`profit_below_min`、`win_rate_below_min`、`drawdown_above_max`、`daily_trades_below_min`、`too_large_for_full_history`、`official_pnl_unreliable`、`same_entity_suspected`、`external_inflow_review`、`data_incomplete`、`full_history_not_run`。
 
+筛选不做链上核对。拉了全量但笔数或份额与官方对不上、或有转换和手续费要从链上回执确定的钱包，标 `needs_review`（原因 `data_incomplete`），表里的指标只供参考；对其中感兴趣的，用 `pm-data run <地址>` 做完链上核对再判断。每个钱包算完就删掉它的原始响应和明细表（加 `--keep-raw` 保留），所以筛选占用的磁盘不会随钱包数增长。
+
 疑似同一人的钱包（候选之间有互转，或共用同一个充值来源）归为一组，每组只保留盈利最高的 1–2 个。没有 `ETHERSCAN_API_KEY` 时只核对充值、提现交易的对手方，报告里注明 `token_transfers_unchecked`。
 
 ## 复现验证步骤
