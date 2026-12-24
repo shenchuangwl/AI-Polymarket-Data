@@ -22,6 +22,7 @@ from pm_data.build.trades import proxy_wallets
 from pm_data.clean import D0, dec, q6, ts_utc
 from pm_data.collectors.chain import ChainCollector, NodeFailure, fill_side, role_from_fill, wallet_net
 from pm_data.config import Config, iso_unix
+from pm_data.incremental import now_unix
 from pm_data.log import get_logger, log_event
 from pm_data.storage import Storage, utcnow_naive
 
@@ -78,8 +79,9 @@ class ChainVerifier:
         for tx, fl in by_tx.items():
             rows.extend(self._fills_from_receipt(wallet, tx, fl, found_by))
         if rows:
-            self.storage.insert_rows("chain_extra_events", rows)
-        return len(rows)
+            return self.storage.insert_rows("chain_extra_events", rows, ignore_existing=True,
+                                            key=("wallet", "kind", "tx_hash", "log_index"))
+        return 0
 
     def _fills_from_receipt(self, wallet: str, tx: str, fills: list[dict], found_by: str) -> list[dict]:
         """一笔交易里本钱包的若干 OrderFilled -> 成交行。实付现金和实收份额取回执的净转账（已扣过手续费，
@@ -127,9 +129,10 @@ class ChainVerifier:
         rows = self.storage.rows(
             "WITH g AS (SELECT ts, SUM(cash_delta) AS cash, MAX(tx_hash) AS tx, COUNT(*) FILTER (WHERE "
             "event_type = 'TRADE_FILL' AND share_delta < 0 AND fee_usdc > 0 AND ts < ?) AS n_sell "
-            "FROM ledger_full WHERE wallet = ? GROUP BY ts) "
-            "SELECT ts, SUM(cash) OVER (ORDER BY ts), tx, SUM(n_sell) OVER (ORDER BY ts) FROM g "
-            "WHERE tx IS NOT NULL ORDER BY ts", [cut, self.qw])
+            "FROM ledger_full WHERE wallet = ? GROUP BY ts), "
+            # 先累计、再筛：没有交易哈希的行（推断出来的拆分）也要计入累计现金，只是不能拿来定位区块
+            "c AS (SELECT ts, SUM(cash) OVER (ORDER BY ts) AS cum, tx, SUM(n_sell) OVER (ORDER BY ts) AS n FROM g) "
+            "SELECT ts, cum, tx, n FROM c WHERE tx IS NOT NULL ORDER BY ts", [cut, self.qw])
         return [{"ts": r[0], "cum": r[1] or D0, "tx": r[2], "n_sell": int(r[3] or 0)} for r in rows]
 
     def cash_check(self, window: tuple[int, int] | None = None, recover: bool = True) -> dict[str, Any]:
@@ -173,29 +176,72 @@ class ChainVerifier:
             segments: list[tuple[dict, dict]] = []
             max_locate = int(self.cfg.get("chain.cash_check.max_locate", 20))
 
-            def locate(a: dict, b: dict) -> None:
+            def locate(a: dict, b: dict, one: bool = False) -> None:
+                """在 a、b 两个时间点之间二分，找出差额发生变化的相邻两组活动。one=True 时每段只找一处。"""
                 if len(segments) > max_locate:
                     return
                 if b["i"] - a["i"] <= 1:
                     segments.append((a, b))
                     return
                 mid = point((a["i"] + b["i"]) // 2)
-                if differs(a, mid):
-                    locate(a, mid)
-                if differs(mid, b):
-                    locate(mid, b)
+                left = differs(a, mid)
+                if left:
+                    locate(a, mid, one)
+                if differs(mid, b) and not (one and left):
+                    locate(mid, b, one)
 
-            for a, b in zip(pts, pts[1:]):
-                if differs(a, b):
-                    locate(a, b)
+            changed = [(a, b) for a, b in zip(pts, pts[1:]) if differs(a, b)]
             findings: list[dict] = []
             # 全历史：第一组之前也算一端，差额应当是 0
             first = pts[0]
             if window is None and abs(first["diff"]) > self.tol:
                 findings += self._before_first(wallet, first)
-            too_many = len(segments) > max_locate
-            for a, b in segments[:max_locate]:
-                findings += self._explain_segment(wallet, a, b)
+            # 全历史、且钱包已经停止活动一天以上：最后一组活动之后也算一段，到最新区块为止余额不应再变
+            # （仍在交易的钱包不做：数据流只取到“现在减 10 分钟”，这之后的成交本来就不在账本里）
+            tail: list[dict] = []
+            last_pt = pts[-1]
+            if window is None and now_unix() - int(last_pt["ts"]) > 86400:
+                head = self.chain.block_number() - 20
+                if head > last_pt["block"]:
+                    bal_head = self.chain.cash_balance_at(wallet, head)
+                    if abs(bal_head - last_pt["balance"]) > self.tol:
+                        tail = self._bisect_blocks(wallet, last_pt["block"], head, last_pt["balance"], bal_head,
+                                                   last_pt["ts"])
+                        if not tail:
+                            tail = [{"category": "unexplained", "amount": q6(bal_head - last_pt["balance"]),
+                                     "ts": None, "tx_hash": None, "block_number": head,
+                                     "note": "最后一组活动之后链上余额变了，但找不到对应的转账", "_rows": []}]
+            findings += tail
+            too_many = False
+            if len(changed) > max_locate // 2:
+                # 差额处处都有：每段先只定位一处（相当于均匀抽样）。多数是转给同一个地址的佣金才不再逐处定位
+                for a, b in changed:
+                    locate(a, b, one=True)
+                sample = []
+                for a, b in segments[:max_locate]:
+                    sample += self._explain_segment(wallet, a, b)
+                self._commissions(sample)
+                n_comm = sum(1 for f in sample if f["category"] == "third_party_commission")
+                if sample and n_comm * 2 >= len(sample):
+                    too_many = True
+                    findings += sample
+                else:
+                    segments.clear()
+            if not too_many:
+                max_locate = int(self.cfg.get("chain.cash_check.max_locate_full", 400))
+                for a, b in changed:
+                    locate(a, b)
+                seen_tx: set = set()
+                for a, b in segments[:max_locate]:
+                    for f in self._explain_segment(wallet, a, b):
+                        if f.get("tx_hash") and f["tx_hash"] in seen_tx:
+                            continue
+                        seen_tx.add(f.get("tx_hash"))
+                        findings.append(f)
+                if len(segments) > max_locate:
+                    findings.append({"category": "unexplained", "amount": D0, "ts": None, "tx_hash": None,
+                                     "block_number": None, "note": f"差额超过 {max_locate} 处，没有全部定位",
+                                     "_rows": []})
         except NodeFailure as exc:
             out.update(status="unavailable", note=f"节点查不到历史余额或回执：{str(exc)[:200]}",
                        rpc_requests=self.chain.requests - req0)
@@ -214,21 +260,72 @@ class ChainVerifier:
              "ledger_cash": p["cum"], "chain_balance": p["balance"], "diff": p["diff"], "note": ""}
             for p in sorted(cache.values(), key=lambda p: p["ts"])])
         unexplained = [f for f in findings if f["category"] == "unexplained"]
-        if recover:
+        by_cat: dict[str, int] = defaultdict(int)
+        for f in findings:
+            by_cat[f["category"]] += 1
+        out["findings_by_category"] = dict(by_cat)
+        if recover and not too_many:
             rows = [r for f in findings for r in f.get("_rows", [])]
-            if rows:
-                self.storage.insert_rows("chain_extra_events", rows)
-            out["recovered_rows"] = len(rows)
-        if not segments and not findings:
+            # 同一行重复补回（上一次写入后还没重建就又核对了一次）只保留一份
+            out["recovered_rows"] = self.storage.insert_rows(
+                "chain_extra_events", rows, ignore_existing=True, key=("wallet", "kind", "tx_hash", "log_index")) \
+                if rows else 0
+        missing_receipt = [f for f in findings if f["category"] == "api_gap"]
+        if not findings and not segments:
             out["status"] = "passed"
         elif unexplained:
             out["status"] = "failed"
+        elif missing_receipt:
+            out["status"] = "api_gap"
+            out["note"] = f"{len(missing_receipt)} 处差额已定位到交易，但取不到回执，补不回来"
         elif too_many:
+            # 差额很多处：抽样定位的全部归得了类。不再逐处定位，完整性以笔数、份额和按日期定位三项为准
             out["status"] = "not_applicable"
-            out["note"] = f"差额超过 {max_locate} 处，抽 {max_locate} 处定位，全部归得了类"
+            cps = sorted({f.get("counterparty") for f in findings if f["category"] == "third_party_commission"
+                          and f.get("counterparty")})
+            out["commission_addresses"] = cps
+            out["note"] = (f"差额处处都有，抽 {len(segments[:max_locate])} 处定位，全部归得了类（"
+                           + "、".join(f"{k} {v} 处" for k, v in sorted(by_cat.items())) + "）；不再逐处定位")
         else:
             out["status"] = "explained"
         return out
+
+    def scan_commission_withdrawals(self, addresses: list[str]) -> dict[str, Any]:
+        """换用 V2 合约之后，第三方应用的佣金被接口记成许多小额 WITHDRAWAL：按收款地址归为佣金，单独列示，
+        不算提现。逐笔取回执看收款地址，所以只在行数不超过上限时做。"""
+        if not addresses or len(self.wallets) != 1:
+            return {"scanned": 0, "commissions": 0}
+        wallet = self.wallets[0]
+        cap = dec(self.cfg.get("chain.commission_scan.max_usdc", "25"))
+        max_rows = int(self.cfg.get("chain.commission_scan.max_rows", 2500))
+        rows = self.storage.rows("SELECT tx_hash, usdc_size, ts FROM fact_activity WHERE query_wallet = ? AND "
+                                 "type = 'WITHDRAWAL' AND usdc_size <= ? ORDER BY ts", [self.qw, cap])
+        done = {r[0] for r in self.storage.rows("SELECT tx_hash FROM chain_extra_events WHERE kind = 'OVERRIDE'")}
+        rows = [r for r in rows if r[0] not in done]
+        if len(rows) > max_rows:
+            return {"scanned": 0, "commissions": 0, "skipped": f"小额提现 {len(rows)} 条，超过逐笔核对的上限 {max_rows}"}
+        targets = {a.lower() for a in addresses}
+        out_rows, total, failed = [], D0, 0
+        for tx, amount, ts in rows:
+            try:
+                rec = self.chain.receipt(tx)
+            except NodeFailure:
+                failed += 1
+                continue
+            if not rec:
+                continue
+            net = wallet_net(rec, wallet, self.cfg)
+            if any(cp in targets and v < 0 for cp, v in net["counterparties"].items()):
+                total += amount
+                out_rows.append({"wallet": wallet, "kind": "OVERRIDE", "tx_hash": tx, "block_number":
+                                 net["block_number"], "ts": ts, "log_index": 0, "usdc_amount": amount,
+                                 "counterparty": next(cp for cp in net["counterparties"] if cp in targets),
+                                 "category": "commission", "note": "接口记成提现的第三方应用佣金（按收款地址归类）",
+                                 "found_by": "commission_scan", "created_at_utc": utcnow_naive()})
+        if out_rows:
+            self.storage.insert_rows("chain_extra_events", out_rows)
+        return {"scanned": len(rows), "commissions": len(out_rows), "commission_usdc": str(q6(total)),
+                "node_failed": failed, "addresses": sorted(targets)}
 
     def _before_first(self, wallet: str, first: dict) -> list[dict]:
         """第一组活动之前的余额不是 0：从它的区块往前退，直到余额为 0，再在两个区块之间二分，
@@ -310,8 +407,8 @@ class ChainVerifier:
         """一笔交易造成的差额归类。ledger_cash=None 表示账本里没有这笔交易。"""
         rec = self.chain.receipt(tx)
         if not rec:
-            return [{"category": "unexplained", "amount": D0, "ts": None, "tx_hash": tx, "block_number": None,
-                     "note": "节点明确返回空回执", "_rows": []}]
+            return [{"category": "api_gap", "amount": D0, "ts": None, "tx_hash": tx, "block_number": None,
+                     "note": "已定位到这笔交易，但节点明确返回空回执，补不回来", "_rows": []}]
         net = wallet_net(rec, wallet, self.cfg)
         blk = net["block_number"]
         ts = self.chain.receipt_block(tx)[1]
@@ -340,7 +437,10 @@ class ChainVerifier:
                                 "counterparty": cp, "category": "direct_transfer",
                                 "note": "接口没有列出的直接转账"}]}]
         d = q6(chain_cash - ledger_cash)
-        if abs(d) <= Decimal("0.000001"):
+        # 旧合约收费期的吃单卖出：链上的手续费只算到小数点后 4–5 位，每笔允许 0.0001 的尾差
+        n_fills = int(self.storage.one("SELECT COUNT(*) FROM ledger_full WHERE wallet = ? AND tx_hash = ? AND "
+                                       "event_type = 'TRADE_FILL'", [self.qw, tx]) or 0)
+        if abs(d) <= Decimal("0.000001") + self.tol_sell * n_fills:
             return []
         types = {r[0] for r in self.storage.rows("SELECT DISTINCT event_type FROM ledger_full WHERE wallet = ? AND "
                                                  "tx_hash = ?", [self.qw, tx])}
@@ -353,10 +453,11 @@ class ChainVerifier:
                                 "note": f"充值/提现行按接口金额入账，回执净变动不同：{what}"}]}]
         if types & {"TRADE_FILL"} and d < 0:
             # ④ 第三方应用在成交后另收的佣金：从本钱包转给交易所合约以外的地址
-            outs = {a: -v for a, v in net["counterparties"].items() if v < 0 and a not in self.exchanges}
+            known = {str(v).lower() for v in (self.cfg.get("chain.contracts") or {}).values()}
+            outs = {a: -v for a, v in net["counterparties"].items() if v < 0 and a not in known}
             if outs:
                 cp, amt = max(outs.items(), key=lambda kv: kv[1])
-                if abs(amt + d) <= CENT or amt >= -d:
+                if abs(amt + d) <= max(CENT, abs(d) * Decimal("0.02")):
                     return [{**base, "category": "third_party_commission", "amount": d, "counterparty": cp,
                              "note": "成交的同一笔交易里转给第三方地址的佣金",
                              "_rows": [{**common, "kind": "COMMISSION", "log_index": 2, "side": "OUT",
@@ -446,6 +547,8 @@ class ChainVerifier:
                 out["role_checked"] += 1
                 out["role_ok"] += int(res["role_expected"] == res["role_api"])
             out["timestamp_shift"] += int(bool(res.get("timestamp_shift")))
+        from pm_data.build.trades import apply_chain_checks
+        apply_chain_checks(self.storage, self.qw)
         checked = out["ok"] + len(out["mismatch"])
         out["checked"] = checked
         out["ok_share"] = (out["ok"] / checked) if checked else None
@@ -455,8 +558,7 @@ class ChainVerifier:
         """一笔交易：回执里本钱包的现金、份额净额 对 账本里同一交易的全部行合计。差额均 ≤ 0.01 记为一致。"""
         rec = self.chain.receipt(tx)
         if rec is None:
-            self.storage.execute("UPDATE fact_trades SET recon_status = 'missing_onchain' WHERE query_wallet = ? "
-                                 "AND tx_hash = ?", [self.qw, tx])
+            self._save_check(tx, "missing_onchain", "所有节点都明确返回空")
             return {"status": "missing_onchain", "cash_diff": None, "share_diff": None, "detail": "所有节点都返回空"}
         wallet = self.wallets[0] if len(self.wallets) == 1 else None
         led = self.storage.rows("SELECT token_id, SUM(share_delta), SUM(cash_delta) FROM ledger_full WHERE "
@@ -489,20 +591,133 @@ class ChainVerifier:
         if len(mine) == 1 and len(api_roles) == 1 and api_roles[0][1] == 1:
             role_expected, role_api = role_from_fill(mine[0], wallet, self.exchanges), api_roles[0][0]
             maker, taker, event_index = mine[0]["maker"], mine[0]["taker"], mine[0]["log_index"]
-        with self.storage.lock:
-            self.storage.execute(
-                "UPDATE fact_trades SET recon_status = ?, recon_detail = ?, block_number = ?, gas_used = ?, "
-                "gas_price = ?, maker = COALESCE(?, maker), taker = COALESCE(?, taker), "
-                "event_index = COALESCE(?, event_index), event_index_source = CASE WHEN ? IS NOT NULL THEN "
-                "'chain_log' ELSE event_index_source END, timestamp_utc = COALESCE(?, timestamp_utc) "
-                "WHERE query_wallet = ? AND tx_hash = ?",
-                ["timestamp_shift" if (ok and shift) else status, detail or None, blk, net["gas_used"],
-                 net["gas_price"], maker, taker, event_index, event_index, ts_utc(bts) if bts else None, self.qw, tx])
-            self.storage.execute("UPDATE fact_activity SET recon_status = ?, recon_detail = ? WHERE query_wallet = ? "
-                                 "AND tx_hash = ?", [status, detail or None, self.qw, tx])
+        self._save_check(tx, status, detail or None, blk, bts, net["gas_used"], net["gas_price"], maker, taker,
+                         event_index, shift)
         return {"status": status, "cash_diff": cash_diff, "share_diff": share_diff, "detail": detail,
                 "role_expected": role_expected, "role_api": role_api, "timestamp_shift": shift,
                 "router": net["router"]}
+
+    def _confirm_settlement(self, conditions: list[str], residual: list[tuple]) -> Any:
+        """剩余份额的估值能否独立确认：用 /v2/tokens 的 resolved 和 final_price 与我方用的结算价比较。
+        返回 True，或一句说明为什么不能确认。"""
+        fn = getattr(self, "tokens_fn", None)
+        if fn is None:
+            return "没有可用的接口确认它们的结算价"
+        official: dict[str, Any] = {}
+        try:
+            for c in conditions:
+                for t in fn(c) or []:
+                    official[str(t.get("token_id"))] = t
+        except Exception as exc:  # noqa: BLE001 - 取不到就是不能确认
+            return f"取不到 /v2/tokens：{type(exc).__name__}"
+        for tok, net_pos, mark, status in residual:
+            o = official.get(str(tok))
+            if o is None or not o.get("resolved") or status != "resolved_unredeemed":
+                return "其中有的还没有结算，或 /v2/tokens 查不到"
+            if dec(o.get("final_price")) != dec(mark):
+                return f"/v2/tokens 的结算价（{o.get('final_price')}）与我方用的（{mark}）不同"
+        return True
+
+    # ================================================================== 手续费来源未知的成交、转换
+    def resolve_unknown_fees(self, max_txs: int | None = None) -> dict[str, Any]:
+        """旧合约上其他类别的吃单卖出：手续费两个接口都不显示，没有字段能判断收没收。取这笔交易的回执，
+        用实收现金倒推手续费（同一交易里有多笔这样的成交时按成交额分摊），结果存表，重新 build 时套用。"""
+        max_txs = int(max_txs if max_txs is not None else self.cfg.get("chain.fee_fix_max_txs", 3000))
+        rows = self.storage.dicts(
+            "SELECT wallet, tx_hash, token_id, side, fill_seq, token_amount, price FROM fact_trades WHERE "
+            "query_wallet = ? AND fee_basis = 'unknown' ORDER BY ts, tx_hash, fill_seq", [self.qw])
+        by_tx: dict[str, list[dict]] = defaultdict(list)
+        for r in rows:
+            by_tx[r["tx_hash"]].append(r)
+        out = {"unknown_fills": len(rows), "txs": len(by_tx), "resolved": 0, "node_failed": 0, "skipped": 0}
+        fixes = []
+        for i, (tx, fills) in enumerate(by_tx.items()):
+            if i >= max_txs:
+                out["skipped"] = len(by_tx) - max_txs
+                break
+            try:
+                rec = self.chain.receipt(tx)
+            except NodeFailure:
+                out["node_failed"] += 1
+                continue
+            if not rec:
+                continue
+            wallet = fills[0]["wallet"]
+            net = wallet_net(rec, wallet, self.cfg)
+            led = self.storage.one("SELECT COALESCE(SUM(cash_delta), 0) FROM ledger_full WHERE wallet = ? AND "
+                                   "tx_hash = ?", [self.qw, tx]) or D0
+            fee_total = q6(led - net["cash_core"])           # 账本按没有手续费入的账：多出来的就是手续费
+            if fee_total < 0:
+                continue                                     # 回执的实收比毛额还多：不是手续费问题，留给现金余额核对
+            gross = sum((f["token_amount"] * f["price"] for f in fills), D0)
+            left = fee_total
+            for j, f in enumerate(fills):
+                part = left if j == len(fills) - 1 else q6(fee_total * f["token_amount"] * f["price"] / gross)
+                left -= part
+                fixes.append({"wallet": wallet, "kind": "FEE_FIX", "tx_hash": tx, "block_number":
+                              net["block_number"], "log_index": f["fill_seq"], "token_id": f["token_id"],
+                              "side": f["side"], "usdc_amount": part, "fee_usdc": part, "category": "fee_from_receipt",
+                              "note": "手续费由回执的实收现金倒推", "found_by": "resolve_unknown_fees",
+                              "created_at_utc": utcnow_naive()})
+                out["resolved"] += 1
+        if fixes:
+            self.storage.insert_rows("chain_extra_events", fixes, ignore_existing=True,
+                                     key=("wallet", "kind", "tx_hash", "log_index"))
+        return out
+
+    def resolve_conversions(self, event_fn=None) -> dict[str, Any]:
+        """多结果市场的转换（CONVERSION）不能按接口的行记账：token_id 为空，usdc_size 是 0，condition_id 是
+        整个事件的编号。取这笔交易的回执，按本钱包的净转账记下现金和每个代币的份额，供账本使用。
+        event_fn(event_slug)：取整个事件的全部市场和代币（得到的代币可能属于钱包从没交易过的市场）。"""
+        rows = self.storage.dicts(
+            "SELECT DISTINCT a.wallet, a.tx_hash, a.ts, a.event_slug FROM fact_activity a WHERE a.query_wallet = ? "
+            "AND a.type = 'CONVERSION' AND NOT EXISTS (SELECT 1 FROM chain_extra_events x WHERE x.kind = "
+            "'CONVERSION_LEG' AND x.tx_hash = a.tx_hash) ORDER BY a.ts", [self.qw])
+        out = {"conversions": len(rows), "resolved": 0, "node_failed": 0, "events": 0}
+        events = set()
+        legs = []
+        for r in rows:
+            try:
+                rec = self.chain.receipt(r["tx_hash"])
+            except NodeFailure:
+                out["node_failed"] += 1
+                continue
+            if not rec:
+                continue
+            net = wallet_net(rec, r["wallet"], self.cfg)
+            items = sorted(net["shares"].items()) or [(None, D0)]
+            for i, (tok, q) in enumerate(items):
+                legs.append({"wallet": r["wallet"], "kind": "CONVERSION_LEG", "tx_hash": r["tx_hash"],
+                             "block_number": net["block_number"], "ts": r["ts"], "log_index": i, "token_id": tok,
+                             "token_amount": q, "usdc_amount": net["cash_core"], "category": "conversion",
+                             "note": "按回执的净转账", "found_by": "resolve_conversions",
+                             "created_at_utc": utcnow_naive()})
+            out["resolved"] += 1
+            if r.get("event_slug"):
+                events.add(r["event_slug"])
+        if legs:
+            self.storage.insert_rows("chain_extra_events", legs, ignore_existing=True,
+                                     key=("wallet", "kind", "tx_hash", "log_index"))
+        if event_fn is not None:
+            for slug in sorted(events):
+                try:
+                    event_fn(slug)
+                    out["events"] += 1
+                except Exception as exc:  # noqa: BLE001 - 取不到事件只影响没交易过的市场的归属
+                    log_event(log, "event metadata unavailable", event=slug, err=str(exc)[:120])
+        return out
+
+    def _save_check(self, tx: str, status: str, detail: str | None, block: int | None = None,
+                    block_ts: int | None = None, gas_used: int | None = None, gas_price: int | None = None,
+                    maker: str | None = None, taker: str | None = None, event_index: int | None = None,
+                    shift: bool = False) -> None:
+        """保存一笔交易的核对结果并套用到事实表（之后重新 build 也会保留）。"""
+        with self.storage.lock:
+            self.storage.execute("DELETE FROM chain_tx_checks WHERE query_wallet = ? AND tx_hash = ?", [self.qw, tx])
+            self.storage.insert_rows("chain_tx_checks", [{
+                "query_wallet": self.qw, "tx_hash": tx, "status": status, "detail": detail, "block_number": block,
+                "block_ts": block_ts, "gas_used": gas_used, "gas_price": gas_price, "maker": maker, "taker": taker,
+                "event_index": event_index, "timestamp_shift": bool(shift), "checked_at_utc": utcnow_naive()}])
 
     # ================================================================== 4. 对账用：逐市场链上重算
     def explain_market(self, key: str, conditions: list[str], neg_risk: bool, max_txs: int | None = None
@@ -550,7 +765,18 @@ class ChainVerifier:
             f"GROUP BY 1 HAVING SUM(share_delta) < -0.01", [self.qw] + conditions)]
         cash_diff = q6(chain_cash - led_cash)
         if abs(cash_diff) <= CENT * max(1, len(txs) // 50) and share_diff <= CENT and not negative:
+            # 现金和份额都与链上一致。还要看剩余份额：它们的估值没有回执可对，结算价要另行确认
+            residual = self.storage.rows(
+                f"SELECT d.token_id, d.net_position, d.mark_price, d.status FROM pnl_decomposition d WHERE "
+                f"d.wallet = ? AND d.condition_id IN ({marks}) AND ABS(d.net_position) > 0.01", [self.qw] + conditions)
+            if residual:
+                confirmed = self._confirm_settlement(conditions, residual)
+                if confirmed is not True:
+                    return {"verdict": "unexplained", "detail":
+                            f"现金和份额与链上一致，但还有 {len(residual)} 个代币有剩余份额，{confirmed}"}
             note = f"{len(txs)} 笔交易的链上现金合计 {q6(chain_cash)} 与我方一致，份额一致"
+            if residual:
+                note += f"；剩余份额的结算价已用 /v2/tokens 确认"
             if neg_risk and router:
                 note += "；新一代合约上经 Router 自行赎回的多结果市场，官方的 total_pnl 不记这笔赎回"
             return {"verdict": "official_error", "detail": note + f"；样例交易 {txs[0]}"}

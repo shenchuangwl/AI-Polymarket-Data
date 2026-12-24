@@ -32,7 +32,7 @@ rate_limits:
 
 http:
   timeout_seconds: 30
-  max_retries: 6
+  max_retries: 10             # 503/429 连续出现时最多再试这么多次（退避 0.5、1、2、4… 秒，上限 30 秒）
   backoff_base_seconds: 0.5
   backoff_max_seconds: 30
   jitter_fraction: 0.25
@@ -47,6 +47,7 @@ storage:
   raw_archive: true
   min_free_gb: 5              # 剩余空间低于这个数就停止写入
   ledger_batch_markets: 500   # 账本按市场分批计算，不把整个钱包一次读进内存
+  pair_chunk_rows: 150000     # 两个成交接口按时间分段配对，每段大约这么多行
 
 fetch:
   since: "all"
@@ -94,7 +95,12 @@ chain:
     points: 20                 # 首尾之外再均匀取多少组
     tolerance_usdc: "0.05"
     legacy_taker_sell_extra: "0.0001"   # 旧合约收费期每笔吃单卖出追加的容差
-    max_locate: 20             # 差额超过这么多处就只抽样定位
+    max_locate: 20             # 差额处处都有且多数是佣金时，抽这么多处定位后不再逐处处理
+    max_locate_full: 400       # 逐处定位的上限
+  fee_fix_max_txs: 3000        # 手续费来源未知的成交，最多为这么多笔交易取回执
+  commission_scan:
+    max_usdc: "25"             # 不超过这个金额的 WITHDRAWAL 才逐笔核对收款地址
+    max_rows: 2500             # 小额提现超过这么多条就不逐笔核对
   sample: 60
 
 fees:
@@ -134,7 +140,7 @@ screen:
   from_markets_top_wallets: 200
   full_history_max_wallets: 15
   target_selected: 5
-  threads: 4
+  threads: 2                    # 快速筛的并发；持仓是重查询，开多了官方接口会返回 503
   presets:
     v2:
       window_days: 180

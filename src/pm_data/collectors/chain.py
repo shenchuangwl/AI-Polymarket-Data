@@ -110,19 +110,29 @@ def decode_transfers(receipt: dict, cfg: Config) -> tuple[list[dict], list[dict]
     return erc20, erc1155
 
 
-def decode_order_filled(lg: dict) -> dict | None:
-    """V1/V2/ExchangeV3 的 OrderFilled：topics = [topic0, orderHash, maker, taker]。
-    V1 的 data = makerAssetId, takerAssetId, makerAmountFilled, takerAmountFilled, fee。
-    只取两个资产和两个数量；`fee` 不使用（旧合约上是退还之前的数）。"""
+V2_FILL_TOPIC = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
+
+
+def decode_order_filled(lg: dict, v2_topic: str = V2_FILL_TOPIC) -> dict | None:
+    """OrderFilled：topics = [topic0, orderHash, maker, taker]，data 的布局新旧合约不同：
+    - V1：makerAssetId, takerAssetId, makerAmountFilled, takerAmountFilled, fee（资产编号 0 表示现金）
+    - V2 / ExchangeV3：side（0 买 1 卖）, tokenId, makerAmountFilled, takerAmountFilled, fee, builder, metadata
+    统一成 maker 一侧的方向、代币、份额和现金。`fee` 不使用（旧合约上是退还之前的数）。"""
     topics = [str(x).lower() for x in lg.get("topics") or []]
     if len(topics) < 4:
         return None
     w = _words(lg.get("data") or "0x")
     if len(w) < 4:
         return None
+    if topics[0] == v2_topic.lower():
+        buy, token = w[0] == 0, str(w[1])
+    else:
+        buy = w[0] == 0
+        token = str(w[1] if buy else w[0])
+    maker_amt, taker_amt = Decimal(w[2]) / SCALE, Decimal(w[3]) / SCALE
     return {"order_hash": topics[1], "maker": _addr(topics[2]), "taker": _addr(topics[3]),
-            "maker_asset_id": str(w[0]), "taker_asset_id": str(w[1]),
-            "maker_amount": Decimal(w[2]) / SCALE, "taker_amount": Decimal(w[3]) / SCALE,
+            "side": "BUY" if buy else "SELL", "token": token,
+            "shares": taker_amt if buy else maker_amt, "cash": maker_amt if buy else taker_amt,
             "tx_hash": str(lg.get("transactionHash") or "").lower(), "log_index": _hex_int(lg.get("logIndex")),
             "block_number": _hex_int(lg.get("blockNumber")), "block_ts": _hex_int(lg.get("blockTimestamp")),
             "exchange": str(lg.get("address") or "").lower()}
@@ -165,7 +175,7 @@ def wallet_net(receipt: dict, wallet: str, cfg: Config) -> dict:
         if str(lg.get("address") or "").lower() == router or any(router[2:] in x for x in tps[1:]):
             has_router = True
         if tps and tps[0] in of:
-            d = decode_order_filled(lg)
+            d = decode_order_filled(lg, str(topics.get("order_filled_v2") or V2_FILL_TOPIC))
             if d and wallet in (d["maker"], d["taker"]):
                 fills.append(d)
     return {"cash": q6(cash_all), "cash_core": q6(cash_core), "cash_in": q6(cash_in), "cash_out": q6(cash_out),
@@ -186,9 +196,10 @@ class ChainCollector:
         self._block_ts: dict[int, int] = {}
 
     # ------------------------------------------------------------------ JSON-RPC
-    def rpc(self, method: str, params: list, urls: list[str] | None = None, empty_ok: bool = False) -> Any:
+    def rpc(self, method: str, params: list, urls: list[str] | None = None, strict_empty: bool = False) -> Any:
         """依次问各个节点。返回第一个非空结果；全部明确返回空时返回 None；
-        没有非空结果且有节点出错时抛出 NodeFailure。"""
+        没有非空结果且有节点出错时抛出 NodeFailure。strict_empty：前面的节点出过错时，后面节点返回的空列表
+        也不算数（备用节点可能只支持近期区块，它的“没有日志”不可信）。"""
         if method not in READ_METHODS:
             raise RpcError(f"RPC 方法 {method} 不在只读白名单里")
         urls = urls or self.urls
@@ -210,6 +221,8 @@ class ChainCollector:
             result = body.get("result")
             if result is None:
                 empties += 1
+                continue
+            if strict_empty and errors and result == []:
                 continue
             return result
         if errors:
@@ -320,7 +333,7 @@ class ChainCollector:
         while lo <= to_block:
             hi = min(int(to_block), lo + step - 1)
             res = self.rpc("eth_getLogs", [{"address": address, "topics": topics, "fromBlock": hex(lo),
-                                            "toBlock": hex(hi)}], empty_ok=True)
+                                            "toBlock": hex(hi)}], strict_empty=True)
             out.extend(res or [])
             lo = hi + 1
         return out
@@ -328,7 +341,8 @@ class ChainCollector:
     def maker_fills(self, exchange: str, topic0: str, wallet: str, from_block: int, to_block: int) -> list[dict]:
         """某个交易所合约上，日志 `maker` 字段等于本钱包的 OrderFilled（挂单和吃单都在这个字段里出现）。"""
         logs = self.get_logs(self.cfg.contract(exchange), [topic0, None, pad_topic(wallet)], from_block, to_block)
-        return [d for d in (decode_order_filled(lg) for lg in logs) if d]
+        v2 = str(self.cfg.get("chain.topics.order_filled_v2") or V2_FILL_TOPIC)
+        return [d for d in (decode_order_filled(lg, v2) for lg in logs) if d]
 
     def any_transfers(self, wallet: str, from_block: int, to_block: int) -> list[dict]:
         """区块范围内进出本钱包的现金代币转账（现金余额核对二分到最后时，用来找出造成差额的交易）。"""
@@ -364,8 +378,5 @@ def role_from_fill(fill: dict, wallet: str, exchanges: set[str]) -> str:
 
 
 def fill_side(fill: dict) -> tuple[str, str, Decimal, Decimal]:
-    """由 maker 一侧的两个资产判断方向：makerAssetId 为 0 表示 maker 付现金（买入）。
-    返回 (方向, 代币, 日志份额, 日志现金)。"""
-    if fill["maker_asset_id"] == "0":
-        return "BUY", fill["taker_asset_id"], fill["taker_amount"], fill["maker_amount"]
-    return "SELL", fill["maker_asset_id"], fill["maker_amount"], fill["taker_amount"]
+    """maker 一侧的 (方向, 代币, 日志份额, 日志现金)。"""
+    return fill["side"], fill["token"], fill["shares"], fill["cash"]

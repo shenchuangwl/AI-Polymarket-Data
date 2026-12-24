@@ -158,3 +158,18 @@ def test_window_only_run_compares_inside_the_window(cfg, ex):
     cash = v.cash_check(window=(T0 + 45, NOW))
     assert cash["status"] == "passed" and cash["first_diff"] == cash["last_diff"] != "0.000000"   # 首尾差额相同
     e.storage.close()
+
+
+def test_chain_verified_fields_survive_a_rebuild(cfg, ex):
+    """抽样核对写回的状态、区块号、gas、对手方不能被之后的重新构建冲掉（run 在核对之后还会再 build 一次）。"""
+    story(ex)
+    e = make_env(cfg, ex)
+    run_pipeline(e, ex.wallet)
+    ChainVerifier(e.cfg, e.storage, e.chain, ex.wallet, "t1").sample_check(60, seed=1)
+    before = e.storage.rows("SELECT tx_hash, recon_status, block_number, gas_used, maker FROM fact_trades ORDER BY 1")
+    assert all(r[1] == "verified_chain" and r[2] and r[3] == 210000 for r in before)
+    run_pipeline(e, ex.wallet)
+    after = e.storage.rows("SELECT tx_hash, recon_status, block_number, gas_used, maker FROM fact_trades ORDER BY 1")
+    assert after == before
+    assert e.storage.count("fact_activity", "recon_status = 'verified_chain'") > 0
+    e.storage.close()

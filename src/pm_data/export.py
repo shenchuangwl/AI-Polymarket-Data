@@ -35,7 +35,7 @@ QUERIES = {
     "transfers": (
         "SELECT timestamp_utc, wallet, event_type, subtype, tx_hash, condition_id, token_id, cash_delta, "
         "share_delta, category, evidence_ref, flags FROM ledger_full WHERE wallet = ? AND event_type <> 'TRADE_FILL' "
-        "ORDER BY seq"),
+        "ORDER BY ts, seq"),
     "positions": (
         "SELECT wallet, condition_id, token_id, slug, event_slug, outcome, bought_shares, sold_shares, split_shares, "
         "merged_shares, redeemed_shares, transfer_in_shares, transfer_out_shares, net_position, buy_cost_usdc, "

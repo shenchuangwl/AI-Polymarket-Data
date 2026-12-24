@@ -182,6 +182,20 @@ class FakeExchange:
         self._chain(tx, ts, cash=D(usdc), shares=shares)
         return tx
 
+    def token_transfer_in(self, ts: int, c: str, outcome: int, size) -> str:
+        """只在链上有的份额转入（ERC-1155），接口没有任何记录。"""
+        tx = self._tx()
+        self._chain(tx, ts, shares={self.tokens(c)[outcome]: D(size)})
+        return tx
+
+    def conversion(self, ts: int, event_cid: str, event_slug: str, legs: dict, cash=0) -> str:
+        """多结果市场的转换：接口的行 token_id 为空、usdc_size 为 0、condition_id 是整个事件的编号。
+        legs：{代币: 份额净变动}；cash：返还给钱包的现金。"""
+        tx = self._tx()
+        self._act(ts, "CONVERSION", tx, condition_id=event_cid, event_slug=event_slug, size=0.0, usdc_size=0.0)
+        self._chain(tx, ts, cash=D(cash), shares={t: D(q) for t, q in legs.items()})
+        return tx
+
     def hidden_transfer(self, ts: int, amount) -> str:
         """只在链上有、接口没有列出的直接转账。"""
         tx = self._tx()
@@ -220,6 +234,11 @@ class FakeExchange:
                 x["net"] -= D(r["size"]); x["proceeds"] += D(r["usdc_size"])
                 if not r["token_id"]:
                     a(toks[1 - r["outcome_index"]], c)["net"] = D(0)
+        last: dict[str, int] = {}
+        for r in self.activity:
+            for token in ([r["token_id"]] if r["token_id"] else
+                          (self.tokens(r["condition_id"]) if r["condition_id"] in self.markets else [])):
+                last[token] = max(last.get(token, 0), r["timestamp"])
         rows = []
         for token, x in acc.items():
             m = self.markets[x["cid"]]
@@ -239,7 +258,7 @@ class FakeExchange:
                          "event_slug": m["slug"], "event_id": m["events"][0]["id"], "title": m["slug"],
                          "outcome": ["Up", "Down"][toks.index(token)], "outcome_index": toks.index(token),
                          "opposite_token_id": toks[1 - toks.index(token)], "end_date": "2026-06-01",
-                         "first_entry_at": T0, "last_event_at": NOW})
+                         "first_entry_at": T0, "last_event_at": last.get(token, T0)})
         return rows
 
     def user_stats(self) -> dict:
@@ -373,10 +392,12 @@ class FakeExchange:
             buy = f["side"] == "BUY"
             maker_asset, taker_asset = (0, int(f["token"])) if buy else (int(f["token"]), 0)
             maker_amt, taker_amt = (f["cash"], f["shares"]) if buy else (f["shares"], f["cash"])
-            log(f["exchange"], [T_FILL_V1 if f["v1"] else T_FILL_V2, "0x" + "0" * 63 + "9", _pad(f["maker"]),
-                                _pad(f["taker"])],
-                _u(maker_asset) + _u(taker_asset) + _u(int(maker_amt * 10 ** 6)) + _u(int(taker_amt * 10 ** 6))
-                + _u(0))
+            head = [T_FILL_V1 if f["v1"] else T_FILL_V2, "0x" + "0" * 63 + "9", _pad(f["maker"]), _pad(f["taker"])]
+            amounts = _u(int(maker_amt * 10 ** 6)) + _u(int(taker_amt * 10 ** 6))
+            if f["v1"]:      # V1：makerAssetId, takerAssetId, makerAmountFilled, takerAmountFilled, fee
+                log(f["exchange"], head, _u(maker_asset) + _u(taker_asset) + amounts + _u(0))
+            else:            # V2：side, tokenId, makerAmountFilled, takerAmountFilled, fee, builder, metadata
+                log(f["exchange"], head, _u(0 if buy else 1) + _u(int(f["token"])) + amounts + _u(0) + _u(0) + _u(0))
         return {"transactionHash": tx, "blockNumber": blk, "gasUsed": hex(210000),
                 "effectiveGasPrice": hex(30 * 10 ** 9), "status": "0x1", "logs": logs}
 

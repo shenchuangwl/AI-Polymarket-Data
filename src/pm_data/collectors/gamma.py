@@ -59,12 +59,16 @@ def normalize_market(m: dict) -> tuple[dict, list[dict]]:
         "source": "gamma", "fetched_at_utc": utcnow_naive(),
     }
     toks = []
+    decs = [dec(x) for x in prices]
+    # 已结束、而且价格是干净的结算结果（多数是 1 和 0，偶尔是 0.5 和 0.5）才算已结算
+    final = closed and len(decs) == len(tokens) > 0 and all(d in (dec(0), dec(1), dec("0.5")) for d in decs) \
+        and sum(decs) == 1
     for i, t in enumerate(tokens):
-        price = dec(prices[i]) if i < len(prices) else None
+        price = decs[i] if i < len(decs) else None
         toks.append({"token_id": str(t), "condition_id": cid, "outcome_index": i,
                      "outcome": outcomes[i] if i < len(outcomes) else None,
                      # 结算价只在市场已结束时取 outcomePrices；不靠 umaResolutionStatus（新一代合约的市场这个字段是空的）
-                     "resolved": closed and price is not None, "final_price": price if closed else None,
+                     "resolved": bool(final), "final_price": price if final else None,
                      "module": None, "neg_risk": bool(m.get("negRisk")), "source": "gamma",
                      "fetched_at_utc": utcnow_naive()})
     return row, toks
@@ -108,8 +112,10 @@ class GammaCollector:
         ids = sorted({str(c).lower() for c in condition_ids if c})
         have: set[str] = set()
         if self.storage is not None and ids:
-            known = self.storage.rows("SELECT condition_id, closed FROM dim_markets")
-            have = {c for c, closed in known if closed or not refresh_open}
+            known = self.storage.rows(
+                "SELECT m.condition_id, m.closed AND NOT EXISTS (SELECT 1 FROM dim_tokens t WHERE t.condition_id = "
+                "m.condition_id AND NOT COALESCE(t.resolved, FALSE)) FROM dim_markets m")
+            have = {c for c, settled in known if settled or not refresh_open}
         todo = [c for c in ids if c not in have]
         got: set[str] = set()
         for i in range(0, len(todo), self.batch):

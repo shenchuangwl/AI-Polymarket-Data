@@ -134,6 +134,17 @@ CREATE TABLE IF NOT EXISTS chain_extra_events (
   token_amount DECIMAL(38,6), usdc_amount DECIMAL(38,6), price DECIMAL(38,18), fee_usdc DECIMAL(38,6),
   counterparty VARCHAR, category VARCHAR, note VARCHAR, found_by VARCHAR, created_at_utc TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS chain_tx_checks (
+  -- 逐笔与链上回执核对的结果。单独存一张表：重新生成 fact_trades 时再套用，核对过的行不会变回 api_only
+  query_wallet VARCHAR, tx_hash VARCHAR, status VARCHAR, detail VARCHAR, block_number BIGINT, block_ts BIGINT,
+  gas_used BIGINT, gas_price BIGINT, maker VARCHAR, taker VARCHAR, event_index INTEGER, timestamp_shift BOOLEAN,
+  checked_at_utc TIMESTAMP, PRIMARY KEY (query_wallet, tx_hash)
+);
+CREATE TABLE IF NOT EXISTS api_gaps (
+  -- 已经定位、但从链上补不回来的缺口（取不到回执等）：涉及的市场在对账时单独列出
+  wallet VARCHAR, condition_id VARCHAR, token_id VARCHAR, missing_shares DECIMAL(38,6), detail VARCHAR,
+  found_at_utc TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS cash_check_points (
   wallet VARCHAR, run_id VARCHAR, ts BIGINT, block_number BIGINT, ledger_cash DECIMAL(38,6),
   chain_balance DECIMAL(38,6), diff DECIMAL(38,6), note VARCHAR

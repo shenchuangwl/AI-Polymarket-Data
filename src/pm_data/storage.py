@@ -42,6 +42,7 @@ class Storage:
         self.con = duckdb.connect(str(self.db_path) if self.db_path else ":memory:", read_only=read_only)
         self._run(f"SET memory_limit='{cfg.get('storage.duckdb_memory_limit', '1GB')}'")
         self._run(f"SET threads={int(cfg.get('storage.duckdb_threads', 2))}")
+        self._run("SET preserve_insertion_order=false")       # 不需要保持插入顺序，省内存
         if self.db_path is not None:
             tmp = self.db_path.parent / "duckdb_tmp"
             tmp.mkdir(parents=True, exist_ok=True)
@@ -75,10 +76,7 @@ class Storage:
     def _run(self, sql: str, params: list | None = None) -> list[tuple]:
         """执行并取完全部结果（DuckDB 2.x 的结果是流式的，不取完会占住连接）。调用方已持有锁。"""
         cur = self.con.execute(sql, params or [])
-        try:
-            return cur.fetchall() if cur.description else []
-        except duckdb.Error:
-            return []
+        return cur.fetchall() if cur.description else []
 
     def execute(self, sql: str, params: list | None = None) -> list[tuple]:
         with self.lock:

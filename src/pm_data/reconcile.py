@@ -68,8 +68,7 @@ def reconcile_wallet(storage: Storage, cfg: Config, wallet: str, explain=None, e
     （可不提供）。返回汇总；逐市场结果写进 reconciliation 表。"""
     rc = cfg.get("reconcile") or {}
     off, mine = official_by_market(storage, wallet), ours_by_market(storage, wallet)
-    gaps = {r[0] for r in storage.rows("SELECT DISTINCT condition_id FROM anomalies_full WHERE wallet = ? AND "
-                                       "kind = 'api_gap'", [wallet])}
+    gaps = {r[0] for r in storage.rows("SELECT DISTINCT condition_id FROM api_gaps WHERE wallet = ?", [wallet])}
     rows = []
     for key in sorted(set(off) | set(mine)):
         o, m = off.get(key), mine.get(key)

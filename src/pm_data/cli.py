@@ -207,8 +207,14 @@ def do_build(app: App, wallet: str, online: bool = True, pairing_only: bool = Fa
     integ = dq.integrity(app.storage, app.cfg, wallet, window, pairing, cash,
                          block_time=app.chain.block_timestamp if online else None)
     report.write_integrity(app.storage, wallet, integ)
-    report.write_qc(app.storage, wallet, summary, window_only=window is not None)
+    report.write_qc(app.storage, wallet, summary, window_only=window is not None,
+                    incomplete=None if usable(integ) else integ["problems"])
     return {"pairing": pairing, "summary": summary, "integrity": integ, "window": window}
+
+
+def usable(integ: dict) -> bool:
+    """这份数据能不能给出盈亏：完整，或者缺的部分已全部定位到市场（api_gap）。"""
+    return bool(integ.get("complete")) or integ.get("status") == "api_gap"
 
 
 def ledger_fingerprint(app: App, wallet: str) -> str:
@@ -234,7 +240,7 @@ def print_build(wallet: str, res: dict) -> None:
         say(f"  官方笔数 {int(c['official_trade_count']):,}，官方市场数 {c.get('official_markets')}")
     if res["window"]:
         say(f"  仅时间窗口 {iso(res['window'][0])} 至 {iso(res['window'][1])}（UTC）：不给出全历史盈亏")
-    elif not integ["complete"] and integ["status"] != "api_gap":
+    elif not usable(integ):
         say("  数据不完整：不给出盈亏。先执行 verify-chain 找出并补回漏掉的成交。")
     else:
         say(f"  成交盈亏（FIFO）{fmt_usd(s['total_pnl_fifo'])}：已实现 {fmt_usd(s['realized_fifo'])}，"
@@ -251,8 +257,15 @@ def do_verify(app: App, wallet: str, sample: int | None = None, seed: int | None
     window = wallet_window(app, wallet)
     out: dict[str, Any] = {"wallet": wallet}
     out["gaps"] = {"checked": [], "recovered": 0} if skip_gaps else v.fill_known_gaps(gaps)
-    if out["gaps"]["recovered"]:
-        say(f"  从链上补回已知空洞里的成交 {out['gaps']['recovered']} 笔，重新构建")
+    out["fee_fix"] = v.resolve_unknown_fees()
+    out["conversions"] = v.resolve_conversions(app.gamma.event_by_slug)
+    if out["gaps"]["recovered"] or out["fee_fix"]["resolved"] or out["conversions"]["resolved"]:
+        if out["gaps"]["recovered"]:
+            say(f"  从链上补回已知空洞里的成交 {out['gaps']['recovered']} 笔，重新构建")
+        if out["fee_fix"]["resolved"]:
+            say(f"  用回执确定了 {out['fee_fix']['resolved']} 笔成交的手续费，重新构建")
+        if out["conversions"]["resolved"]:
+            say(f"  用回执入账了 {out['conversions']['resolved']} 笔转换，重新构建")
         do_build(app, wallet)
     cash = v.cash_check(window=window)
     passes = [cash]
@@ -274,6 +287,11 @@ def do_verify(app: App, wallet: str, sample: int | None = None, seed: int | None
                 cash = {**again, "findings": [f for p in passes for f in p["findings"]]}
             break
         cash = again
+    if cash.get("commission_addresses"):
+        # 第三方应用的佣金：把接口记成小额提现的那部分也按收款地址归为佣金，然后重新构建
+        out["commission_scan"] = v.scan_commission_withdrawals(cash["commission_addresses"])
+        if out["commission_scan"].get("commissions"):
+            do_build(app, wallet)
     cash["ledger_fingerprint"] = ledger_fingerprint(app, wallet)
     out["cash_check"] = cash
     d = report.reports_dir(app.storage, wallet)
@@ -283,6 +301,15 @@ def do_verify(app: App, wallet: str, sample: int | None = None, seed: int | None
     report.write_json(d / "chain_sample.json", out["sample"])
     report.write_json(d / "verify_chain.json", out)
     res = do_build_integrity_only(app, wallet, cash)
+    if cash["status"] == "api_gap" and res["shares"]["ours_smaller"]:
+        # 已经定位、但补不回来的缺口：把市场、代币、缺少的份额记下来，对账时单独列出
+        from pm_data.storage import utcnow_naive
+        app.storage.execute("DELETE FROM api_gaps WHERE wallet = ?", [wallet])
+        app.storage.insert_rows("api_gaps", [
+            {"wallet": wallet, "condition_id": it.get("condition_id"), "token_id": it["token_id"],
+             "missing_shares": -dec(it["diff"]), "detail": cash.get("note"), "found_at_utc": utcnow_naive()}
+            for it in res["shares"]["ours_smaller"]])
+        res = do_build_integrity_only(app, wallet, cash)
     out["integrity"] = res
     return out
 
@@ -295,6 +322,10 @@ def do_build_integrity_only(app: App, wallet: str, cash: dict | None) -> dict:
     pairing = old.get("pairing") or pairing
     integ = dq.integrity(app.storage, app.cfg, wallet, window, pairing, cash, block_time=app.chain.block_timestamp)
     report.write_integrity(app.storage, wallet, integ)
+    summ = app.storage.rows("SELECT summary_json FROM wallet_summary WHERE wallet = ?", [wallet])
+    if summ:
+        report.write_qc(app.storage, wallet, json.loads(summ[0][0]), window_only=window is not None,
+                        incomplete=None if usable(integ) else integ["problems"])
     return integ
 
 
@@ -304,8 +335,17 @@ def print_verify(wallet: str, out: dict) -> None:
         f"最大差额 {cash.get('max_abs_diff')} USDC，节点请求 {cash.get('rpc_requests', 0)} 次）")
     if cash.get("note"):
         say(f"  {cash['note']}")
+    cs = out.get("commission_scan")
+    if cs and cs.get("scanned"):
+        say(f"  第三方应用佣金：核对了 {cs['scanned']} 条小额提现的收款地址，其中 {cs['commissions']} 条是佣金，"
+            f"合计 {cs.get('commission_usdc')} USDC（单独列示，不算提现）")
+    elif cs and cs.get("skipped"):
+        say(f"  第三方应用佣金：{cs['skipped']}")
     for f in cash.get("findings") or []:
         say(f"  差额 {f.get('amount')} USDC：{f.get('category')}，{iso(f.get('ts'))} UTC，{f.get('note')}，交易 {f.get('tx_hash')}")
+    integ = out.get("integrity")
+    if integ is not None and not usable(integ):
+        say(f"  完整性：{integ['status_text']}（{'；'.join(integ['problems'])}）")
     if smp:
         share = "—" if smp["ok_share"] is None else f"{smp['ok_share']:.1%}"
         say(f"  抽样 {smp['sampled']} 笔（成交 {smp['trade_txs']}、其他 {smp['other_txs']}）：一致 {smp['ok']}（{share}），"
@@ -333,6 +373,7 @@ def do_reconcile(app: App, wallet: str, explain_top: int | None = None, online: 
     explain = None
     if online:
         v = ChainVerifier(app.cfg, app.storage, app.chain, wallet, app.run_id)
+        v.tokens_fn = lambda condition: app.data.tokens(condition=condition)
         explain = v.explain_market
     rep = reconcile_wallet(app.storage, app.cfg, wallet, explain, explain_top, cash.get("status"))
     if snapshot_dates:
@@ -382,7 +423,15 @@ def do_export(app: App, wallet: str, formats: list[str] | None = None) -> dict:
     from pm_data.export import export_wallet
     out = export_wallet(app.storage, wallet, app.cfg.data_dir / "export" / wallet,
                         formats or list(app.cfg.get("export.formats", ["csv", "parquet"])))
-    say(f"导出 {short(wallet)} -> {rel(out['dir'])}")
+    window = wallet_window(app, wallet)
+    scope = Path(out["dir"]) / "SCOPE.txt"
+    if window is not None:
+        # 只拉了时间窗口：在导出目录里写明范围，免得这些文件被当成全部历史
+        scope.write_text(f"仅时间窗口：{iso(window[0])} 至 {iso(window[1])}（UTC）。窗口之前取得的份额不在这些文件里，"
+                         f"不能据此计算全历史盈亏。\n", encoding="utf-8")
+    elif scope.exists():
+        scope.unlink()
+    say(f"导出 {short(wallet)} -> {rel(out['dir'])}" + ("（仅时间窗口，见 SCOPE.txt）" if window is not None else ""))
     for name, info in sorted(out["files"].items()):
         say(f"  {name}: {info['rows']:,} 行，{info['bytes']:,} 字节")
     return out
@@ -478,7 +527,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         for w in wallets_arg(args.wallets):
             res = do_build(app, w, online=not args.offline)
             print_build(w, res)
-            if not res["integrity"]["complete"] and res["integrity"]["status"] != "api_gap":
+            if not usable(res["integrity"]):
                 code = EXIT_QUALITY
             elif not res["summary"]["self_check_passed"] and res["window"] is None:
                 code = EXIT_QUALITY
@@ -505,6 +554,8 @@ def verify_exit(out: dict) -> int:
         return EXIT_UNAVAILABLE
     if cash["status"] == "failed":
         return EXIT_QUALITY
+    if out.get("integrity") is not None and not usable(out["integrity"]):
+        return EXIT_QUALITY
     if smp and smp["checked"] and smp["ok_share"] is not None and smp["ok_share"] < 0.98:
         return EXIT_QUALITY
     if smp and smp["sampled"] and smp["checked"] == 0:
@@ -520,7 +571,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         if integ.get("window"):
             say(f"{short(w)} 只拉取了时间窗口：逐市场对账需要全部历史。用 `pm-data fetch {w} --since all` 拉全量后再对账。")
             return EXIT_QUALITY
-        if not integ.get("complete") and integ.get("status") != "api_gap":
+        if not usable(integ):
             say(f"数据不完整（{'；'.join(integ.get('problems') or [])}）：不给出盈亏和对账结论。")
             return EXIT_QUALITY
         dates = [d.strip() for d in (args.snapshot_dates or "").split(",") if d.strip()]
@@ -537,8 +588,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         w = wallets_arg([args.wallet])[0]
         integ = require_complete(app, w)
         formats = [f.strip() for f in args.format.split(",") if f.strip()] if args.format else None
-        if not integ.get("complete") and integ.get("status") != "api_gap":
-            say("注意：数据不完整，导出的文件只反映已取得的部分。")
+        if not usable(integ):
+            say(f"数据不完整（{'；'.join(integ.get('problems') or [])}）：不导出盈亏文件。"
+                f"先执行 pm-data verify-chain {w} 找出并补回缺的部分。")
+            return EXIT_QUALITY
         try:
             do_export(app, w, formats)
         except ValueError as exc:
@@ -570,14 +623,18 @@ def run_wallet(app: App, wallet: str, since: str, sample: int | None, seed: int 
     if window is not None:
         say(f"  仅时间窗口：跳过逐市场对账和全历史盈亏。完整性：{integ['status_text']}")
         codes.append(EXIT_OK if integ["status"] == "window" else EXIT_QUALITY)
-    elif not integ["complete"] and integ["status"] != "api_gap":
-        say(f"  数据不完整（{'；'.join(integ['problems'])}）：不给出盈亏，不做对账。")
+    elif not usable(integ):
+        say(f"  数据不完整（{'；'.join(integ['problems'])}）：不给出盈亏，不做对账，不导出。")
         codes.append(EXIT_QUALITY)
+        bad = [c for c in codes if c != EXIT_OK]
+        say(f"  报告目录：{rel(app.cfg.data_dir / 'reports' / wallet)}")
+        return EXIT_QUALITY if EXIT_QUALITY in bad else bad[0]
     else:
         if integ["status"] == "api_gap":
-            gaps = app.storage.rows("SELECT condition_id, amount, detail FROM anomalies_full WHERE wallet = ? AND "
-                                    "kind = 'api_gap'", [wallet])
-            say(f"  有 {len(gaps)} 处已定位但补不回来的缺口，涉及的市场在对账时单独列出。")
+            gaps = app.storage.rows("SELECT condition_id, token_id, missing_shares FROM api_gaps WHERE wallet = ?",
+                                    [wallet])
+            say(f"  有 {len(gaps)} 处已定位但补不回来的缺口（共缺 {sum((g[2] or D0 for g in gaps), D0)} 份），"
+                f"涉及的市场在对账时单独列出。")
         print_build(wallet, res)
         rec = do_reconcile(app, wallet, explain_top)
         print_reconcile(wallet, rec)

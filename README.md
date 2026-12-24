@@ -225,7 +225,7 @@ pm-data --config my.yaml schedule --loop      # 一直运行，每 30 秒检查�
 | `verify-chain 钱包` | 现金余额核对；找到漏掉的成交就补回并重新 `build`；再抽样与链上回执核对 | `--sample N`（默认 60）；`--seed N`；`--no-known-gaps` 不用配置里的空洞清单 |
 | `reconcile 钱包` | 与官方逐市场对账并给出是否达标 | `--explain-top N`（默认 10）；`--snapshot-dates 日期,日期`；`--offline` |
 | `screen` | 阶段 A 筛选 | `--candidates 文件`、`--from-markets N`、`--leaderboard`、`--preset v2\|v1\|crypto15m\|crypto5m`、`--as-of 日期\|last-trade`、`--window-days N`、`--timeframe 5m\|15m`、`--max-full N`、`--keep-raw` |
-| `export 钱包` | 导出标准文件 | `--format csv,json,jsonl,parquet`（默认 `csv,parquet`） |
+| `export 钱包` | 导出标准文件（数据不完整时不导出，退出码 4；只拉了时间窗口时在目录里写 `SCOPE.txt`） | `--format csv,json,jsonl,parquet`（默认 `csv,parquet`） |
 | `run 钱包…` | 一条命令执行全部步骤并写运行清单 | `--since`、`--sample`、`--seed`、`--explain-top`、`--format` |
 | `schedule` | 按配置定时执行 | `--once`（默认）或 `--loop` |
 
@@ -343,16 +343,40 @@ reconcile：与官方逐市场 total_pnl 对账，差额最大的市场用链上
 | `third_party_commission` | 第三方应用在成交后另收的佣金 | 单独列示，不算提现 |
 | `unexplained` | 归不进以上任何一类 | 按数据不完整处理 |
 
-`cash_check` 的结果：`passed`（没有差额）、`explained`（有差额，全部归了类）、`failed`（有无法归类的差额）、`not_applicable`、`unavailable`（节点查不到历史余额；这一项没有核对，退出码 3）。
+`cash_check` 的结果：
 
-没有差额的钱包，现金余额核对约需 45 至 70 次节点请求、10 秒左右。
+| 结果 | 含义 |
+|---|---|
+| `passed` | 没有差额 |
+| `explained` | 有差额，全部归了类，补得回来的已经补回 |
+| `failed` | 有无法归类的差额，按数据不完整处理 |
+| `not_applicable` | 差额处处都有，抽样定位的多数是转给同一个地址的佣金：不再逐处定位，完整性以笔数、份额和按日期定位三项为准 |
+| `api_gap` | 差额已经定位到交易，但取不到回执，补不回来：照常计算和对账，所有输出都写明缺了什么 |
+| `unavailable` | 节点查不到历史余额：这一项没有核对，退出码 3 |
+
+已经停止活动一天以上的钱包，还会比较最后一组活动之后到最新区块的余额，找出此后接口没有列出的转账。没有差额的钱包，现金余额核对约需 45 至 70 次节点请求、10 秒左右。
+
+`verify-chain` 还做两件要靠回执才能确定的事：旧合约上非 crypto 类别的吃单卖出，用回执的实收现金倒推手续费（`fee_basis` 从 `unknown` 变成 `chain`）；多结果市场的转换（`CONVERSION`），按回执里本钱包的净转账入账。这两类在取到回执之前都算“数据不完整”。
+
+完整性结论（`data_integrity_report.md` 的第一行）：
+
+| 结论 | 含义 | 能否给出盈亏 |
+|---|---|---|
+| 完整 | 笔数等于官方，份额核对通过 | 能 |
+| 完整（官方少计） | 笔数多于官方，份额核对通过，现金余额核对为 `passed` 或 `explained` | 能 |
+| 笔数多于官方，待现金余额核对 | 同上，但还没有执行 `verify-chain` | 不能 |
+| 有已定位但补不回来的缺口 | 见 `api_gap` | 能，涉及的市场单独列出 |
+| 仅时间窗口 | 用了 `--since` | 不给全历史盈亏 |
+| 数据不完整 | 两个接口配不上、笔数少于官方、缺买入份额、手续费或转换还没用回执确定，或现金余额核对有无法归类的差额 | 不能，退出码 4 |
+
+钱包仍在交易时，官方统计和持仓是实时的，而三个数据流只取到“现在减 10 分钟”：这之后有变动的代币不参加份额核对，官方笔数的截止时刻晚于数据流时也不据此判断缺数据。
 
 ### 对账口径
 
 - 官方逐市场盈亏取 `/v2/positions` 的 `total_pnl`（不是 `realized_pnl`）。`CLOSED` 和 `OPEN` 都取，按（`proxy_wallet`、`token_id`）去重，两边都有时留 `OPEN` 那一行。
 - 总额对照 `/v2/user-stats`：成交盈亏对 `position_pnl`，加上返佣奖励后对 `economic_pnl`，手续费对 `fees_paid`，笔数对 `trade_count`。
 - 默认达标标准：总额误差 ≤ 1%（官方盈亏绝对值不到 100 USDC 时改为相差 ≤ 1 USDC），差额 ≤ 1 USDC 的市场占比 ≥ 95%，≤ 5 USDC 的占比 ≥ 99.9%。
-- 官方的逐市场盈亏也会错：差额超过 1 USDC 的市场按差额从大到小取前 10 个，用该市场全部交易的链上回执重算；我方与链上一致时原因记为 `official_error`，单独列出。
+- 官方的逐市场盈亏也会错：差额超过 1 USDC 的市场按差额从大到小取前 10 个，用该市场全部交易的链上回执重算；我方的现金和份额与链上一致、并且这个市场已经没有剩余份额（或剩余份额的结算价经 `/v2/tokens` 确认）时，原因记为 `official_error`，单独列出。
 
 ## 输出文件与字段
 
@@ -371,7 +395,9 @@ reconcile：与官方逐市场 total_pnl 对账，差额最大的市场用链上
 | `closings` | 每次平仓一行（筛选指标的基础） |
 | `holding_period_breakdown`、`wallet_pnl_timeseries_daily` | 持仓周期分解、每日盈亏序列 |
 | `raw_rpc_receipts`、`chain_erc20_transfers`、`chain_erc1155_transfers` | 链上抽样的回执原文与哈希、解码后的转账 |
-| `chain_extra_events` | 从链上补回的成交，以及现金余额核对发现的转账 |
+| `chain_tx_checks` | 逐笔与回执核对的结果（重新 `build` 时自动套用，核对过的行不会变回 `api_only`） |
+| `chain_extra_events` | 从链上补回的成交，现金余额核对发现的转账，回执倒推的手续费，转换的各条腿 |
+| `api_gaps` | 已定位但补不回来的缺口：市场、代币、缺少的份额 |
 | `reconciliation`、`anomalies_full`、`cash_check_points` | 对账结果、异常清单、现金余额核对的各个时间点 |
 
 `fact_trades` 的字段：
@@ -482,7 +508,9 @@ python3 -m venv .venv
 
 **能处理仍在交易的钱包吗？** 能。三个数据流共用同一个截止时刻（现在减 10 分钟）；成交特别多的钱包建议用 `--since` 只取时间窗口。
 
-**组合投注和多结果市场？** 组合投注的盈亏单独列出，不进入逐市场对账。多结果市场的转换（`CONVERSION`）需要链上回执才能入账，没有解析的会标 `conversion_unresolved`。
+**组合投注和多结果市场？** 组合投注的盈亏单独列出，不进入逐市场对账。多结果市场的转换（`CONVERSION`）由 `verify-chain` 取链上回执后入账（换出份额的成本先减去返还的现金，再平均分给得到的每个代币）；在那之前标 `conversion_unresolved`，算数据不完整。同一事件的市场在对账时合在一起比。
+
+**账户名下有多个钱包？** 成交、活动和已平仓持仓会包含该账户的全部钱包，每行写明是哪一个。现金余额核对需要逐个钱包分开做，当前版本对这种账户返回 `unavailable`。
 
 ## 故障排查
 

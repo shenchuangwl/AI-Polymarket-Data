@@ -82,13 +82,14 @@ class TokenBook:
     def avg_unit(self) -> Decimal:
         return self.avg_cost_total / self.avg_qty if self.avg_qty > 0 else D0
 
-    def add(self, qty: Decimal, cost_total: Decimal, ts: int) -> None:
+    def add(self, qty: Decimal, cost_total: Decimal, ts: int, avg_cost_total: Decimal | None = None) -> None:
+        """avg_cost_total：平均成本口径下的成本（转换时两种口径换出的成本不同）；不给就与 FIFO 相同。"""
         self.position += qty
         if qty <= 0:
             return
         self.lots.append([qty, cost_total / qty, ts])
         self.avg_qty += qty
-        self.avg_cost_total += cost_total
+        self.avg_cost_total += cost_total if avg_cost_total is None else avg_cost_total
 
     def remove(self, qty: Decimal, ts: int) -> tuple[Decimal, Decimal, Decimal, list]:
         """移出 qty。返回（配上的数量, FIFO 成本, 平均成本, 被平掉的批次片段）。"""
@@ -414,15 +415,19 @@ def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None
                     row(e, "CONVERSION", t, D0, q, flags=flag)
             cash = e.usdc * e.sign
             if gains:
-                # 换出份额的成本（有现金返还时先减去现金）平均分给得到的每个代币，官方也是这样分的
-                basis = cost_f - cash
-                each = basis / len(gains)
+                # 换出份额的成本（有现金返还时先减去现金）平均分给得到的每个代币，官方也是这样分的。
+                # 返还的现金超过成本时，超出的部分是已实现盈利，得到的代币成本记 0
+                basis_f, basis_a = cost_f - cash, cost_a - cash
+                gain_f, gain_a = max(-basis_f, D0), max(-basis_a, D0)
+                each_f, each_a = max(basis_f, D0) / len(gains), max(basis_a, D0) / len(gains)
                 for t, q in gains:
                     st = touch(t, token_cid.get(t), e.ts)
-                    books[t].add(q, each if each > 0 else D0, e.ts)
+                    books[t].add(q, each_f, e.ts, avg_cost_total=each_a)
                     st.transfer_in += q
                     row(e, "CONVERSION", t, D0, q)
-                row(e, "CONVERSION", None, cash, D0, flags="cash_leg")
+                row(e, "CONVERSION", None, cash, D0, gain_f, gain_a, flags="cash_leg")
+                T["conversion_realized_fifo"] += gain_f
+                T["conversion_realized_avg"] += gain_a
             else:
                 row(e, "CONVERSION", None, cash, D0, cash - cost_f, cash - cost_a, flags="cash_leg")
                 T["conversion_realized_fifo"] += cash - cost_f
@@ -455,6 +460,12 @@ def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None
             row(e, "FEE", None, -e.usdc, D0, category="fee")
         else:
             out.counts["unknown"] += 1
+            if "conversion_unresolved" in e.flags:
+                out.anomalies.append({"kind": "conversion_unresolved", "severity": "error", "condition_id": e.cid,
+                                      "token_id": None, "tx_hash": e.tx, "ts": e.ts, "amount": D0,
+                                      "detail": "转换要按链上回执的净转账入账，还没有取回执（执行 verify-chain）"})
+                row(e, "UNKNOWN", None, D0, D0, category="unknown")
+                continue
             out.anomalies.append({"kind": "unknown_event", "severity": "warn", "condition_id": e.cid,
                                   "token_id": e.token, "tx_hash": e.tx, "ts": e.ts, "amount": e.usdc,
                                   "detail": f"无法识别的活动类型 {e.subtype or k}，原样保留，不参与计算"})

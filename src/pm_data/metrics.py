@@ -17,8 +17,10 @@ from typing import Any, Iterable
 from pm_data.clean import D0, iso
 
 
-def sort_closings(rows: Iterable[dict]) -> list[dict]:
-    return sorted(rows, key=lambda r: (r["ts"], r.get("tx_hash") or "", r.get("condition_id") or ""))
+def sort_closings(rows: Iterable[dict], key: str = "pnl_fifo") -> list[dict]:
+    """全序：时间、交易哈希、条件编号相同时再按类型、盈亏、数量排，读出的行序不同也得到同样的结果。"""
+    return sorted(rows, key=lambda r: (r["ts"], r.get("tx_hash") or "", r.get("condition_id") or "",
+                                       r.get("kind") or "", r.get(key) or D0, r.get("qty") or D0))
 
 
 def drawdown(points: Iterable[tuple[int, Decimal]], min_peak: Decimal) -> dict[str, Any]:
@@ -45,7 +47,7 @@ def drawdown(points: Iterable[tuple[int, Decimal]], min_peak: Decimal) -> dict[s
 def closing_metrics(closings: Iterable[dict], min_peak: Decimal = Decimal(1000), key: str = "pnl_fifo"
                     ) -> dict[str, Any]:
     """按平仓次数计算的指标（判定用），另附按市场统计的胜率和集中度（只供参考）。"""
-    rows = sort_closings(closings)
+    rows = sort_closings(closings, key)
     n = len(rows)
     wins = [r[key] for r in rows if r[key] > 0]
     losses = [-r[key] for r in rows if r[key] < 0]

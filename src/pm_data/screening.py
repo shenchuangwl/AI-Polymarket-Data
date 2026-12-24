@@ -231,8 +231,9 @@ def full_metrics(app, wallet: str, preset_name: str, preset: dict, q: dict) -> d
     start, end, stopped = q["window_start_ts"], q["as_of_ts"], q.get("stopped_trading")
     tf = preset.get("timeframe")
     hi = 2 ** 62 if stopped else end          # 已停止交易：随后的结算和赎回也算进去
-    rows = app.storage.dicts("SELECT ts, tx_hash, condition_id, kind, pnl_fifo, pnl_avg, slug FROM closings "
-                             "WHERE wallet = ? AND ts >= ? AND ts <= ?", [wallet, start, hi])
+    rows = app.storage.dicts("SELECT ts, tx_hash, condition_id, kind, pnl_fifo, pnl_avg, qty, slug FROM closings "
+                             "WHERE wallet = ? AND ts >= ? AND ts <= ? ORDER BY ts, tx_hash, condition_id, kind, "
+                             "pnl_fifo, qty", [wallet, start, hi])
     if tf:
         rows = [r for r in rows if (parse_updown_slug(r["slug"]) or {}).get("timeframe") == tf]
     m = closing_metrics(rows, min_peak)
@@ -339,8 +340,8 @@ def entity_groups(app, results: list[dict], max_txs: int = 8) -> dict[str, str]:
             continue
         w = r["wallet"]
         txs = [x[0] for x in app.storage.rows(
-            "SELECT tx_hash FROM closings WHERE FALSE UNION ALL SELECT DISTINCT tx_hash FROM api_activity WHERE "
-            "wallet = ? AND type IN ('DEPOSIT', 'WITHDRAWAL') LIMIT ?", [w, max_txs])]
+            "SELECT tx_hash FROM (SELECT tx_hash, MIN(ts) AS t FROM api_activity WHERE wallet = ? AND type IN "
+            "('DEPOSIT', 'WITHDRAWAL') GROUP BY 1) ORDER BY t, tx_hash LIMIT ?", [w, max_txs])]
         for tx in txs:
             try:
                 rec = app.chain.receipt(tx)

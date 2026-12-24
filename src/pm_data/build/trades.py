@@ -102,16 +102,16 @@ PAIR_SQL = """
 WITH a AS (
   SELECT *, ROW_NUMBER() OVER (PARTITION BY proxy_wallet, tx_hash, token_id, side, price, ts
                                ORDER BY size, dup_seq) AS rn
-  FROM api_activity WHERE wallet = ? AND type = 'TRADE'),
+  FROM api_activity WHERE wallet = ? AND type = 'TRADE' AND ts > ? AND ts <= ?),
 t AS (
   SELECT *, ROW_NUMBER() OVER (PARTITION BY proxy_wallet, tx_hash, token_id, side, price, ts
                                ORDER BY size, dup_seq) AS rn,
             ROW_NUMBER() OVER (PARTITION BY proxy_wallet, tx_hash, token_id, side, size, price, ts
                                ORDER BY dup_seq) AS rk
-  FROM api_trades WHERE wallet = ? AND variant = 'all'),
+  FROM api_trades WHERE wallet = ? AND variant = 'all' AND ts > ? AND ts <= ?),
 k AS (
   SELECT proxy_wallet, tx_hash, token_id, side, size, price, ts, COUNT(*) AS n_taker
-  FROM api_trades WHERE wallet = ? AND variant = 'taker' GROUP BY ALL)
+  FROM api_trades WHERE wallet = ? AND variant = 'taker' AND ts > ? AND ts <= ? GROUP BY ALL)
 SELECT COALESCE(a.proxy_wallet, t.proxy_wallet) AS proxy_wallet, COALESCE(a.tx_hash, t.tx_hash) AS tx_hash,
        COALESCE(a.token_id, t.token_id) AS token_id, COALESCE(a.side, t.side) AS side,
        COALESCE(a.price, t.price) AS price, COALESCE(a.ts, t.ts) AS ts,
@@ -129,6 +129,19 @@ ORDER BY ts, tx_hash, token_id, side, price, a_size
 """
 
 
+def time_chunks(storage: Storage, wallet: str, rows_per_chunk: int) -> list[tuple[int, int]]:
+    """把这个钱包的成交按时间切成若干段 (起, 止]，每段大约 rows_per_chunk 行；同一秒的行不会被拆开。"""
+    span = storage.rows("SELECT MIN(ts), MAX(ts) FROM (SELECT ts FROM api_activity WHERE wallet = ? AND type = 'TRADE' "
+                        "UNION ALL SELECT ts FROM api_trades WHERE wallet = ?)", [wallet, wallet])[0]
+    if span[0] is None:
+        return []
+    cuts = [r[0] for r in storage.rows(
+        "SELECT ts FROM (SELECT ts, ROW_NUMBER() OVER (ORDER BY ts) AS rn FROM api_trades WHERE wallet = ? AND "
+        "variant = 'all') WHERE rn % ? = 0 ORDER BY ts", [wallet, max(1, int(rows_per_chunk))])]
+    bounds = sorted(set([int(span[0]) - 1] + [int(c) for c in cuts] + [int(span[1])]))
+    return [(a, b) for a, b in zip(bounds, bounds[1:])]
+
+
 def _markets(storage: Storage, wallet: str) -> dict[str, dict]:
     rows = storage.dicts(
         "SELECT m.condition_id, m.market_id, m.fee_type, m.fees_enabled, m.maker_rebates_fee_share_bps, "
@@ -144,57 +157,63 @@ def build_fact_trades(storage: Storage, cfg: Config, wallet: str, run_id: str, s
     markets = _markets(storage, wallet)
     stats = {"wallet": wallet, "paired": 0, "unpaired_activity": 0, "unpaired_trades": 0, "taker": 0, "maker": 0,
              "fee_unknown": 0, "combo_fills": 0, "missing_market_meta": 0, "fees_usdc": D0, "chain_fills": 0}
-    with storage.lock:
-        storage.execute("DELETE FROM fact_trades WHERE query_wallet = ?", [wallet])
-        storage.execute("DELETE FROM fact_activity WHERE query_wallet = ?", [wallet])
-        # 配对结果先落到临时表，再分批取出计算：百万笔的钱包不能一次读进内存
-        storage.execute("CREATE OR REPLACE TEMP TABLE _pairs AS SELECT p.*, ROW_NUMBER() OVER () AS rid, "
-                        "ROW_NUMBER() OVER (PARTITION BY tx_hash, proxy_wallet, token_id, side "
-                        "ORDER BY price, a_size, t_size) - 1 AS fill_seq FROM (" + PAIR_SQL + ") p",
-                        [wallet, wallet, wallet])
-        total = int(storage.execute("SELECT COUNT(*) FROM _pairs")[0][0])
+    storage.execute("DELETE FROM fact_trades WHERE query_wallet = ?", [wallet])
+    storage.execute("DELETE FROM fact_activity WHERE query_wallet = ?", [wallet])
     missing_meta: set[str] = set()
     chunk = 50000
-    for lo in range(1, total + 1, chunk):
-        batch: list[dict] = []
-        for r in storage.dicts("SELECT * FROM _pairs WHERE rid BETWEEN ? AND ? ORDER BY rid", [lo, lo + chunk - 1]):
-            if r["only_trades"]:
-                stats["unpaired_trades"] += 1
-                continue
-            if r["only_activity"]:
-                stats["unpaired_activity"] += 1
-                continue
-            stats["paired"] += 1
-            combo = is_combo(r["condition_id"], r["slug"])
-            m = markets.get(r["condition_id"])
-            calc = compute_fill(r["side"], r["role"], r["ts"], r["a_size"], r["a_usdc"], r["price"], r["t_size"],
-                                m, rules)
-            if calc["fee_basis"] == "unknown":
-                stats["fee_unknown"] += 1
-                if m is None and not combo:
-                    missing_meta.add(r["condition_id"])
-            if combo:
-                stats["combo_fills"] += 1
-            stats[r["role"]] = stats.get(r["role"], 0) + 1
-            stats["fees_usdc"] += calc["fee_usdc"] or D0
-            when = ts_utc(r["ts"])
-            batch.append({
-                "chain_id": 137, "tx_hash": r["tx_hash"], "event_index": None, "fill_seq": r["fill_seq"],
-                "event_index_source": None, "block_number": None, "timestamp_utc": when, "source_timestamp": when,
-                "wallet": r["proxy_wallet"], "role": r["role"], "maker": None, "taker": None,
-                "token_id": r["token_id"], "condition_id": r["condition_id"],
-                "market_id": (m or {}).get("market_id"), "outcome": r["outcome"], "side": r["side"],
-                "price": r["price"], "token_amount": calc["token_amount"], "usdc_amount": calc["usdc_amount"],
-                "fee_usdc": calc["fee_usdc"], "fee_basis": calc["fee_basis"], "gas_used": None, "gas_price": None,
-                "source": "data_api_v2", "source_version": source_version, "ingest_run_id": run_id,
-                "recon_status": "api_only", "recon_detail": None, "ts": r["ts"], "gross_size": r["a_size"],
-                "outcome_index": r["outcome_index"], "slug": r["slug"], "event_slug": r["event_slug"],
-                "is_combo": combo, "query_wallet": wallet})
-        storage.insert_rows("fact_trades", batch)
+    # 按时间分段配对（同一秒的行一定在同一段里）：百万笔的钱包不能一次读进内存，也不能让一个查询占满内存上限
+    for lo_ts, hi_ts in time_chunks(storage, wallet, int(cfg.get("storage.pair_chunk_rows", 150000))):
+        with storage.lock:
+            storage.execute("CREATE OR REPLACE TEMP TABLE _pairs AS SELECT p.*, ROW_NUMBER() OVER () AS rid, "
+                            "ROW_NUMBER() OVER (PARTITION BY tx_hash, proxy_wallet, token_id, side "
+                            "ORDER BY price, a_size, t_size) - 1 AS fill_seq FROM (" + PAIR_SQL + ") p",
+                            [wallet, lo_ts, hi_ts] * 3)
+            total = int(storage.execute("SELECT COUNT(*) FROM _pairs")[0][0])
+        for lo in range(1, total + 1, chunk):
+            batch: list[dict] = []
+            for r in storage.dicts("SELECT * FROM _pairs WHERE rid BETWEEN ? AND ? ORDER BY rid",
+                                   [lo, lo + chunk - 1]):
+                if r["only_trades"]:
+                    stats["unpaired_trades"] += 1
+                    continue
+                if r["only_activity"]:
+                    stats["unpaired_activity"] += 1
+                    continue
+                stats["paired"] += 1
+                combo = is_combo(r["condition_id"], r["slug"])
+                m = markets.get(r["condition_id"])
+                calc = compute_fill(r["side"], r["role"], r["ts"], r["a_size"], r["a_usdc"], r["price"],
+                                    r["t_size"], m, rules)
+                if calc["fee_basis"] == "unknown":
+                    stats["fee_unknown"] += 1
+                    if m is None and not combo:
+                        missing_meta.add(r["condition_id"])
+                if combo:
+                    stats["combo_fills"] += 1
+                stats[r["role"]] = stats.get(r["role"], 0) + 1
+                stats["fees_usdc"] += calc["fee_usdc"] or D0
+                when = ts_utc(r["ts"])
+                batch.append({
+                    "chain_id": 137, "tx_hash": r["tx_hash"], "event_index": None, "fill_seq": r["fill_seq"],
+                    "event_index_source": None, "block_number": None, "timestamp_utc": when,
+                    "source_timestamp": when, "wallet": r["proxy_wallet"], "role": r["role"], "maker": None,
+                    "taker": None, "token_id": r["token_id"], "condition_id": r["condition_id"],
+                    "market_id": (m or {}).get("market_id"), "outcome": r["outcome"], "side": r["side"],
+                    "price": r["price"], "token_amount": calc["token_amount"], "usdc_amount": calc["usdc_amount"],
+                    "fee_usdc": calc["fee_usdc"], "fee_basis": calc["fee_basis"], "gas_used": None,
+                    "gas_price": None, "source": "data_api_v2", "source_version": source_version,
+                    "ingest_run_id": run_id, "recon_status": "api_only", "recon_detail": None, "ts": r["ts"],
+                    "gross_size": r["a_size"], "outcome_index": r["outcome_index"], "slug": r["slug"],
+                    "event_slug": r["event_slug"], "is_combo": combo, "query_wallet": wallet})
+            storage.insert_rows("fact_trades", batch)
     storage.execute("DROP TABLE IF EXISTS _pairs")
     stats["missing_market_meta"] = len(missing_meta)
     stats["chain_fills"] = add_chain_fills(storage, wallet, run_id, source_version, markets)
     stats["activity_rows"] = build_fact_activity(storage, wallet, run_id, source_version)
+    stats["fee_unknown"] = apply_fee_fixes(storage, wallet)
+    stats["fees_usdc"] = storage.one("SELECT COALESCE(SUM(fee_usdc), 0) FROM fact_trades WHERE query_wallet = ?",
+                                     [wallet])
+    apply_chain_checks(storage, wallet)
     log_event(log, "fact_trades built", **{k: (str(v) if isinstance(v, Decimal) else v) for k, v in stats.items()})
     return stats
 
@@ -204,7 +223,7 @@ def add_chain_fills(storage: Storage, wallet: str, run_id: str, source_version: 
     """把从链上补回的成交（chain_extra_events 里 kind = 'FILL'）并入 fact_trades。
     这些行的 source 和 fee_basis 都是 chain，recon_status 是 verified_chain，没有 source_timestamp。"""
     rows = storage.dicts("SELECT * FROM chain_extra_events WHERE wallet IN (SELECT DISTINCT proxy_wallet FROM "
-                         "api_activity WHERE wallet = ? UNION SELECT ?) AND kind = 'FILL' ORDER BY ts, log_index",
+                         "api_activity WHERE wallet = ? UNION SELECT ?) AND kind = 'FILL' ORDER BY ts, tx_hash, log_index",
                          [wallet, wallet])
     if not rows:
         return 0
@@ -239,6 +258,39 @@ def add_chain_fills(storage: Storage, wallet: str, run_id: str, source_version: 
             "is_combo": False, "query_wallet": wallet})
     storage.insert_rows("fact_trades", out)
     return len(out)
+
+
+def apply_fee_fixes(storage: Storage, wallet: str) -> int:
+    """手续费来源未知的成交：套用由回执的实收现金倒推出的手续费（chain_extra_events 里 kind = 'FEE_FIX'）。"""
+    with storage.lock:
+        storage.execute(
+            "UPDATE fact_trades SET fee_usdc = x.fee_usdc, usdc_amount = CASE WHEN fact_trades.side = 'SELL' THEN "
+            "fact_trades.usdc_amount - x.fee_usdc ELSE fact_trades.usdc_amount + x.fee_usdc END, fee_basis = 'chain' "
+            "FROM chain_extra_events x WHERE x.kind = 'FEE_FIX' AND fact_trades.query_wallet = ? AND "
+            "fact_trades.fee_basis = 'unknown' AND x.wallet = fact_trades.wallet AND x.tx_hash = fact_trades.tx_hash "
+            "AND x.token_id = fact_trades.token_id AND x.side = fact_trades.side AND "
+            "x.log_index = fact_trades.fill_seq", [wallet])
+    return storage.count("fact_trades", "query_wallet = ? AND fee_basis = 'unknown'", [wallet])
+
+
+def apply_chain_checks(storage: Storage, wallet: str) -> None:
+    """把已保存的链上核对结果（chain_tx_checks）套用到事实表：状态、区块号、区块时间、gas、对手方、日志序号。
+    接口不返回这些字段，只有核对过的行才有；其余留空，不编造。"""
+    with storage.lock:
+        storage.execute(
+            "UPDATE fact_trades SET recon_status = CASE WHEN c.status = 'verified_chain' AND c.timestamp_shift THEN "
+            "'timestamp_shift' ELSE c.status END, recon_detail = c.detail, block_number = c.block_number, "
+            "gas_used = c.gas_used, gas_price = c.gas_price, maker = COALESCE(c.maker, fact_trades.maker), "
+            "taker = COALESCE(c.taker, fact_trades.taker), event_index = COALESCE(c.event_index, "
+            "fact_trades.event_index), event_index_source = CASE WHEN c.event_index IS NOT NULL THEN 'chain_log' ELSE "
+            "fact_trades.event_index_source END, timestamp_utc = CASE WHEN c.block_ts IS NOT NULL THEN "
+            "to_timestamp(c.block_ts) AT TIME ZONE 'UTC' ELSE fact_trades.timestamp_utc END "
+            "FROM chain_tx_checks c WHERE c.query_wallet = ? AND fact_trades.query_wallet = c.query_wallet AND "
+            "fact_trades.tx_hash = c.tx_hash AND fact_trades.source <> 'chain'", [wallet])
+        storage.execute(
+            "UPDATE fact_activity SET recon_status = c.status, recon_detail = c.detail FROM chain_tx_checks c "
+            "WHERE c.query_wallet = ? AND fact_activity.query_wallet = c.query_wallet AND "
+            "fact_activity.tx_hash = c.tx_hash", [wallet])
 
 
 def build_fact_activity(storage: Storage, wallet: str, run_id: str, source_version: str) -> int:

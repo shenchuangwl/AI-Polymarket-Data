@@ -174,7 +174,10 @@ class DataApiCollector:
             self.storage.execute("DELETE FROM api_positions WHERE wallet = ? AND status_query = ? AND "
                                  "ingest_run_id <> ?", [wallet, staging, snapshot])
         rows, pages = [], 0
-        for page in self.iter_pages("/v2/positions", {"user": wallet, "status": status}, "data_positions",
+        params = {"user": wallet, "status": status}
+        if status != "CLOSED":
+            params["include_archived"] = True      # 已归档市场上的持仓也要（与 CLOSED 同用会返回 400）
+        for page in self.iter_pages("/v2/positions", params, "data_positions",
                                     resume=resume, checkpoint={"_snapshot": snapshot} if resume else None):
             pages += 1
             batch = []
@@ -194,10 +197,13 @@ class DataApiCollector:
                 n_staged = self.storage.count("api_positions", "wallet = ? AND status_query = ?", [wallet, staging])
                 if pages == 0 and n_staged == 0:
                     return self.stored_positions(wallet, status)       # 这个快照已经完成，沿用已入库的
-                self.storage.execute("DELETE FROM api_positions WHERE wallet = ? AND status_query = ?",
-                                     [wallet, status])
-                self.storage.execute("UPDATE api_positions SET status_query = ? WHERE wallet = ? AND "
-                                     "status_query = ?", [status, wallet, staging])
+                # 中断在“这一页进了暂存、断点还没记”之间时，续传会把这一页再存一遍：替换时按代币去重
+                staged = self.storage.dicts("SELECT * FROM api_positions WHERE wallet = ? AND status_query = ?",
+                                            [wallet, staging])
+                uniq = {(r["proxy_wallet"], r["token_id"]): {**r, "status_query": status} for r in staged}
+                self.storage.execute("DELETE FROM api_positions WHERE wallet = ? AND status_query IN (?, ?)",
+                                     [wallet, status, staging])
+                self.storage.insert_rows("api_positions", uniq.values())
                 return self.stored_positions(wallet, status)
             self.storage.execute("DELETE FROM api_positions WHERE wallet = ? AND status_query = ?", [wallet, status])
             self.storage.insert_rows("api_positions", rows)

@@ -18,7 +18,14 @@ from pm_data.config import Config
 from pm_data.storage import Storage
 
 STATUS_TEXT = {"complete": "完整", "official_undercount": "完整（官方少计）", "incomplete": "数据不完整",
-               "window": "仅时间窗口", "no_official": "没有官方统计可比", "api_gap": "有已定位但补不回来的缺口"}
+               "window": "仅时间窗口", "no_official": "没有官方统计可比", "api_gap": "有已定位但补不回来的缺口",
+               "pending_cash_check": "笔数多于官方，要等现金余额核对通过才能确认（先执行 verify-chain）"}
+
+
+def feeds_end(storage: Storage, wallet: str) -> int | None:
+    """三个数据流共同的截止时刻（现在减 10 分钟那一刻）。官方统计和持仓是实时的，比它新的部分不能拿来比。"""
+    v = storage.one("SELECT MIN(covered_to) FROM feed_state WHERE wallet = ?", [wallet])
+    return None if v is None else int(v)
 
 
 def latest_user_stats(storage: Storage, wallet: str) -> dict:
@@ -68,6 +75,12 @@ def count_check(storage: Storage, wallet: str, window: tuple[int, int] | None = 
     out["stored_fills_at_cutoff"] = at_cutoff
     out["diff_vs_official"] = at_cutoff - int(official)
     out["result"] = "equal" if at_cutoff == int(official) else ("more" if at_cutoff > int(official) else "less")
+    end = feeds_end(storage, wallet)
+    out["feeds_end_ts"] = end
+    if out["result"] == "less" and cutoff and end is not None and int(cutoff) > end:
+        # 官方统计的截止时刻比数据流的截止时刻还晚：多出来的可能就是这几分钟里的成交，不能据此说我方少
+        out["result"] = "pending"
+        out["note"] = "官方统计截止于数据流的截止时刻之后，笔数暂时无法比较（钱包仍在交易）"
     return out
 
 
@@ -79,7 +92,10 @@ def share_check(storage: Storage, cfg: Config, wallet: str, window: tuple[int, i
     last_fill = {r[0]: r[1] for r in storage.rows(
         "SELECT token_id, MAX(ts) FROM fact_trades WHERE query_wallet = ? GROUP BY 1", [wallet])}
     off = official_positions(storage, wallet)
+    end = feeds_end(storage, wallet)
+    gaps = {r[0] for r in storage.rows("SELECT token_id FROM api_gaps WHERE wallet = ?", [wallet])}
     out: dict[str, Any] = {"tokens_official": len(off), "tokens_ours": len(ours), "compared": 0, "ok": 0,
+                           "in_api_gap": 0,
                            "official_smaller": [], "ours_smaller": [], "stale": 0, "with_transfers": [],
                            "skipped_combo": 0, "only_official": [], "tolerance": str(tol)}
     seen = set()
@@ -90,6 +106,14 @@ def share_check(storage: Storage, cfg: Config, wallet: str, window: tuple[int, i
             fe = p.get("first_entry_at")
             if fe is None or not (window[0] <= int(fe) <= window[1]):
                 continue
+        # 这一行在数据流截止之后还有变动（钱包仍在交易）：官方这一行已经包含我方还没取的成交，不比
+        if end is not None and max(int(p.get("last_event_at") or 0), int(p.get("first_entry_at") or 0)
+                                   if ours.get(tok) is None else 0) > end:
+            out["stale"] += 1
+            continue
+        if tok in gaps:
+            out["in_api_gap"] += 1
+            continue
         mine = ours.get(tok)
         if mine is None:
             if (p.get("total_size") or D0) > tol:
@@ -159,8 +183,17 @@ def integrity(storage: Storage, cfg: Config, wallet: str, window: tuple[int, int
         problems.append(f"{len(shr['ours_smaller'])} 个代币的买入份额少于官方（缺少买入或拆分）")
     if shr["only_official"]:
         problems.append(f"{len(shr['only_official'])} 个官方有记录的代币在我方没有成交")
-    gaps = storage.count("anomalies_full", "wallet = ? AND kind = 'api_gap'", [wallet])
+    gaps = storage.count("api_gaps", "wallet = ?", [wallet])
+    out["api_gaps"] = gaps
     cash_status = (cash or {}).get("status")
+    n_unknown_fee = storage.count("fact_trades", "query_wallet = ? AND fee_basis = 'unknown'", [wallet])
+    out["fee_unknown_fills"] = n_unknown_fee
+    if n_unknown_fee:
+        # 旧合约上其他类别的吃单卖出：手续费两个接口都不显示，要以链上回执为准；没确定之前盈亏会偏高
+        problems.append(f"{n_unknown_fee} 笔成交的手续费还没有用链上回执确定（先执行 verify-chain）")
+    n_conv = storage.count("anomalies_full", "wallet = ? AND kind = 'conversion_unresolved'", [wallet])
+    if n_conv:
+        problems.append(f"{n_conv} 笔转换（CONVERSION）还没有用链上回执入账（先执行 verify-chain）")
     if window is not None:
         status = "incomplete" if problems else "window"
     elif cnt["result"] == "no_official":
@@ -172,19 +205,24 @@ def integrity(storage: Storage, cfg: Config, wallet: str, window: tuple[int, int
     elif problems:
         status = "incomplete"
     elif cnt["result"] == "more":
-        # 多于官方：没有哪个代币是官方比我方大，且现金余额核对通过或已全部归类，才记为“官方少计”
-        if cash_status in (None, "not_run", "passed", "explained", "not_applicable"):
+        # 多于官方：没有哪个代币是官方比我方大，并且现金余额核对是 passed 或 explained，才记为“官方少计”
+        if cash_status in ("passed", "explained"):
             status = "official_undercount"
-        else:
+        elif cash_status in ("failed", "unavailable"):
             problems.append("成交笔数多于官方，且现金余额核对没有通过")
             status = "incomplete"
+        else:
+            problems.append("成交笔数多于官方：现金余额核对通过之前不能确认是官方少计")
+            status = "pending_cash_check"
     else:
         status = "complete"
     if cash_status == "failed":
         problems.append("现金余额核对有无法归类的差额")
         status = "incomplete"
-    if status == "incomplete" and gaps and cash_status == "api_gap" and not unpaired:
-        status = "api_gap"
+    if gaps and not unpaired and cash_status in ("api_gap", "passed", "explained") and \
+            status in ("incomplete", "complete", "official_undercount") and not n_unknown_fee and not n_conv and \
+            not shr["ours_smaller"] and not shr["only_official"] and cnt.get("feeds_complete"):
+        status = "api_gap"          # 缺的部分已全部定位到市场：照常计算和对账，但所有输出都写明缺了什么
     out["status"], out["status_text"], out["problems"] = status, STATUS_TEXT[status], problems
     out["complete"] = status in ("complete", "official_undercount", "window", "no_official")
     return out

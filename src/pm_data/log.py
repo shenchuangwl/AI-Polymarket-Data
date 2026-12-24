@@ -15,7 +15,7 @@ _CONFIGURED = False
 # Env vars whose values must never reach logs, raw archives, fetch_log rows or error messages.
 # POLYGON_RPC_URL often embeds a provider key in its path or query string.
 SECRET_ENV_KEYS = ("POLYGON_RPC_URL", "ETHERSCAN_API_KEY", "POLYGONSCAN_API_KEY", "HTTP_PROXY", "HTTPS_PROXY",
-                   "ALL_PROXY")
+                   "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 # 查询串或文本里 "apikey=..." 一类的写法：不管值来自哪里，一律隐去
 _KV_SECRET_RE = re.compile(r"(?i)\b(api[_-]?key|apikey|access[_-]?token|token|secret|password)=([^&\s\"']{6,})")
 
@@ -28,7 +28,7 @@ def redact(value):
     for key in SECRET_ENV_KEYS:
         secret = os.environ.get(key)
         if secret and len(secret) >= 6 and secret in text:
-            text = text.replace(secret, f"<redacted:{key}>")
+            text = text.replace(secret, f"<redacted:{key.upper()}>")
     text = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=<redacted>", text)
     return text if isinstance(value, str) or text != str(value) else value
 

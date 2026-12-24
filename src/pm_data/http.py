@@ -300,8 +300,9 @@ class ApiClient:
                 ra = parse_retry_after(resp.headers.get("retry-after")) if self.honor_retry_after else None
                 if attempt >= retries:
                     raise HttpError(f"HTTP {status} after {attempt + 1} attempts", status, url, resp.text[:300], ra)
-                delay = ra if ra is not None else self.backoff_delay(attempt)
-                if delay > self.max_retry_after:
+                # 服务端给了 Retry-After 就至少等那么久；连续失败时再按指数退避加长，不硬闯
+                delay = self.backoff_delay(attempt) if ra is None else max(ra, self.backoff_delay(attempt))
+                if ra is not None and ra > self.max_retry_after:
                     raise HttpError(f"HTTP {status}: Retry-After {delay:.0f}s exceeds max", status, url,
                                     resp.text[:300], ra)
                 log_event(log, "retryable status", url=url, status=status, attempt=attempt, delay=round(delay, 2))
@@ -333,7 +334,7 @@ class ApiClient:
             r = self.client.request(method, url, params=params, json=json_body, timeout=timeout)
             return (r.status_code < 400, r.status_code, "" if r.status_code < 400 else r.text[:120])
         except Exception as exc:  # noqa: BLE001 - doctor 不能崩溃
-            return (False, None, redact(f"{type(exc).__name__}: {str(exc)[:160]}"))
+            return (False, None, redact(f"{type(exc).__name__}: {exc}")[:200])
 
     # -- 游标翻页
     def _record(self, ep: Endpoint, key: dict, page: int, cursor: str, rows: int, status: str,
@@ -374,6 +375,7 @@ class ApiClient:
         if action == "skip":
             return
         fetched = 0
+        resumed = action == "continue"
         while True:
             q = dict(params)
             q["limit"] = size
@@ -382,6 +384,13 @@ class ApiClient:
             try:
                 res = self.get(ep, q)
             except HttpError as exc:
+                if resumed and fetched == 0 and exc.status_code is not None and 400 <= exc.status_code < 500:
+                    # 存下来的游标被服务端拒绝了（过期或格式换了）：不能拿它反复重试，从第一页重新翻
+                    log_event(log, "saved cursor rejected, restarting pagination", endpoint=ep.path,
+                              status=exc.status_code)
+                    self._record(ep, key, 0, "", 0, "restart", error=str(exc))
+                    cursor, page_no, resumed = None, 0, False
+                    continue
                 self._record(ep, key, page_no, cursor or "", 0, "error", error=str(exc))
                 raise
             payload = res.payload
