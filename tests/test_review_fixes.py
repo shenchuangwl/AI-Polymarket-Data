@@ -378,3 +378,22 @@ def test_quick_screen_reads_positions_only_when_they_can_change_the_outcome(cfg,
     assert not [p for p, q in ex.calls if p == "/v2/positions"]
     assert r["status"] == "needs_review" and r["reason_codes"] == ["too_large_for_full_history"]
     e.storage.close()
+
+
+def test_last_trade_window_marks_only_idle_wallets_as_stopped(cfg, ex, monkeypatch):
+    """--as-of last-trade：最后一次成交在几天以前才算“已停止交易”；今天还在成交的钱包不能这样标（实测 0xd44e…）。"""
+    from types import SimpleNamespace
+
+    import pm_data.screening as screening
+    c = ex.market(1, "btc-updown-5m-1780000200")
+    ex.trade(T0 + 10, c, 0, "BUY", 5, "0.5")
+    e = make_env(cfg, ex)
+    app = SimpleNamespace(cfg=cfg, data=e.data, client=e.client, storage=e.storage)
+    last = T0 + 10
+    day_end = (last // 86400 + 1) * 86400 - 1
+    monkeypatch.setattr(screening, "now_unix", lambda: last + 3600)            # 一小时前还在成交
+    assert screening.resolve_as_of(app, ex.wallet, "last-trade") == (day_end, False, last)
+    monkeypatch.setattr(screening, "now_unix", lambda: last + 30 * 86400)      # 一个月没有成交
+    assert screening.resolve_as_of(app, ex.wallet, "last-trade") == (day_end, True, last)
+    assert int(cfg.get("screen.stopped_after_days")) == 7
+    e.storage.close()

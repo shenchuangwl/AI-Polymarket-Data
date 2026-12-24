@@ -97,13 +97,15 @@ def last_trade_ts(app, wallet: str) -> int | None:
 
 
 def resolve_as_of(app, wallet: str, as_of: str | None) -> tuple[int, bool, int | None]:
-    """(窗口终点, 是否已停止交易的口径, 最后一次成交时间)。last-trade：最后一次成交那天的结束（UTC）。"""
+    """(窗口终点, 是否已停止交易, 最后一次成交时间)。last-trade：最后一次成交那天的结束（UTC）。
+    最后一次成交距今不少于 screen.stopped_after_days 天才算已停止交易；仍在交易的钱包不这样标。"""
     now = now_unix()
     if as_of == "last-trade":
         last = last_trade_ts(app, wallet)
         if last is None:
             return now, False, None
-        return (last // 86400 + 1) * 86400 - 1, True, last
+        idle_days = int(app.cfg.get("screen.stopped_after_days", 7))
+        return (last // 86400 + 1) * 86400 - 1, now - last >= idle_days * 86400, last
     if as_of:
         return resolve_since(as_of, now) + 86399, False, None
     return now, False, None

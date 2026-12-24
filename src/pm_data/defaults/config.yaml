@@ -143,6 +143,7 @@ screen:
   full_history_max_wallets: 15
   target_selected: 5
   threads: 2                    # 快速筛的并发；持仓是重查询，开多了官方接口会返回 503
+  stopped_after_days: 7         # --as-of last-trade：最后一次成交距今不少于这么多天，才标“已停止交易”
   presets:
     v2:
       window_days: 180
