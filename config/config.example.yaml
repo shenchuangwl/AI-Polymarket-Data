@@ -1,0 +1,25 @@
+# 用法：pm-data --config config/config.example.yaml <命令>
+# 这里只写要改的键，其余沿用包内的默认值（src/pm_data/defaults/config.yaml）。不要在这里写密钥。
+
+storage:
+  duckdb_memory_limit: "1GB"      # 内存紧张时调小，例如 512MB
+  ledger_batch_markets: 500       # 账本每批处理的市场数
+  min_free_gb: 5                  # 剩余空间低于这个数就停止写入
+
+chain:
+  sample: 60                      # verify-chain 默认抽样笔数
+
+reconcile:
+  total_error_pct: 1.0
+  share_le_1_min: 0.95
+  share_le_5_min: 0.999
+
+screen:
+  max_fills_full: 500000          # 超过这个笔数的钱包不拉全量，标 needs_review
+
+schedule:
+  alert_command: ""               # 任务失败时调用；参数：任务名、退出码、日志路径
+  jobs:
+    - name: "daily-window"
+      every_minutes: 1440
+      command: ["run", "0x0000000000000000000000000000000000000001", "--since", "7d"]

@@ -1,0 +1,181 @@
+# pm_data 默认配置（随包安装）。用 `pm-data --config 你的文件.yaml` 覆盖其中任意一项，文件里只写要改的键。
+# 这里不放任何密钥：密钥只从环境变量或当前目录的 .env 读取。
+
+project:
+  user_agent: "pm-data (read-only research client)"
+
+apis:
+  data:
+    base_url: "https://data-api.polymarket.com"
+    page_size: 1000            # 接口上限
+    holders_pnl_limit: 100     # include_pnl=true 时的上限
+    trade_filter_amount: "0.000001"   # filter_type=TOKENS 的最小值；默认 0.01 会隐去小额成交，传 0 也一样
+    active_end_lag_seconds: 600        # 钱包仍在交易时，两个成交接口共用的 end = 现在 - 10 分钟
+  gamma:
+    base_url: "https://gamma-api.polymarket.com"
+    condition_batch: 50        # 每批条件编号数；100 会在翻页时返回 414
+  clob:
+    base_url: "https://clob.polymarket.com"
+
+# 每 10 秒限额的一半（官方：Data API 总计 800，trades 300，positions/activity/prices-history 各 200；
+# Gamma 总计 4000，markets 300，events 500；CLOB 总计 9000，book 1500）
+rate_limits:
+  default:        {capacity: 5,  refill_per_second: 5}
+  data_trades:    {capacity: 15, refill_per_second: 15}
+  data_activity:  {capacity: 10, refill_per_second: 10}
+  data_positions: {capacity: 10, refill_per_second: 10}
+  data_other:     {capacity: 10, refill_per_second: 10}
+  data_snapshot:  {capacity: 1,  refill_per_second: 0.0333}   # positions/snapshot：同一客户端每 30 秒一次
+  gamma:          {capacity: 15, refill_per_second: 15}
+  clob:           {capacity: 20, refill_per_second: 20}
+  rpc:            {capacity: 6,  refill_per_second: 6}
+
+http:
+  timeout_seconds: 30
+  max_retries: 6
+  backoff_base_seconds: 0.5
+  backoff_max_seconds: 30
+  jitter_fraction: 0.25
+  retry_statuses: [429, 500, 502, 503, 504]
+  honor_retry_after: true
+  max_retry_after_seconds: 120
+
+storage:
+  duckdb_file: "pm_data.duckdb"
+  duckdb_memory_limit: "1GB"
+  duckdb_threads: 2
+  raw_archive: true
+  min_free_gb: 5              # 剩余空间低于这个数就停止写入
+  ledger_batch_markets: 500   # 账本按市场分批计算，不把整个钱包一次读进内存
+
+fetch:
+  since: "all"
+  parallel_feeds: 3           # activity、trades(全部)、trades(吃单) 三个流并行
+
+chain:
+  chain_id: 137
+  # 设置了环境变量 POLYGON_RPC_URL 时它排在最前，下面两个免密钥公共节点作备用
+  rpc_urls:
+    - "https://polygon.drpc.org"                 # 回执、历史余额(eth_call)、日志(每次最多 100 块)
+    - "https://polygon-bor-rpc.publicnode.com"   # 回执；历史 eth_call 会返回 403
+  history_call_urls: ["https://polygon.drpc.org"]
+  getlogs_max_blocks: 100
+  getlogs_pad_blocks: 8
+  contracts:
+    ctf: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+    ctf_exchange_v2: "0xE111180000d2663C0091e4f400237545B87B996B"
+    neg_risk_exchange_v2: "0xe2222d279d744050d28e00520010520000310F59"
+    ctf_exchange_v1: "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
+    neg_risk_exchange_v1: "0xC5d563A36AE78145C45a50134d48A1215220f80a"
+    neg_risk_adapter: "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
+    position_manager: "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+    exchange_v3: "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+    router: "0x12121212006e4CD160D18e3f00711DA5c3372600"
+    binary_module: "0x1000008dD9001B968442c1000017eaE6E0dA00Ba"
+    neg_risk_module: "0x200000900045e3B6259600682756002200028933"
+    combinatorial_module: "0x30000034706C7d8e12009DAB006Be20000c031A8"
+    pusd: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+    usdc_e: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+    usdc_native: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+  cash_tokens: ["usdc_e", "pusd"]                 # 现金余额核对只加这两种；原生 USDC 要先换成 USDC.e 才能交易
+  transfer_cash_tokens: ["usdc_e", "pusd", "usdc_native"]
+  share_contracts: ["ctf", "position_manager"]
+  topics:
+    order_filled_v1: "0xd0a08e8c493f9c94f29311604c9de1b4e8c8d4c06bd0c789af57f2d65bfec0f6"
+    order_filled_v2: "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
+    erc20_transfer: "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    erc1155_single: "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"
+    erc1155_batch: "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+  # 官方成交接口已知的空洞（UTC）：缺的是旧 CTF Exchange 合约上的成交。发现新的就加在这里。
+  api_gaps:
+    - {name: "2026-01-22", start: "2026-01-22T08:28:04Z", end: "2026-01-22T08:37:28Z", from_block: 81975257, to_block: 81975537, exchange: "ctf_exchange_v1", topic: "order_filled_v1"}
+    - {name: "2026-02-19", start: "2026-02-19T07:46:02Z", end: "2026-02-19T07:55:26Z", from_block: 83183570, to_block: 83183850, exchange: "ctf_exchange_v1", topic: "order_filled_v1"}
+  cash_check:
+    points: 20                 # 首尾之外再均匀取多少组
+    tolerance_usdc: "0.05"
+    legacy_taker_sell_extra: "0.0001"   # 旧合约收费期每笔吃单卖出追加的容差
+    max_locate: 20             # 差额超过这么多处就只抽样定位
+  sample: 60
+
+fees:
+  fee_start: "2026-01-07T00:01:00Z"          # 此前不收费
+  sell_times_price_from: "2026-01-08T01:04:00Z"   # 这段时间卖出手续费 = 份额 × 费率项 × p
+  sell_times_price_to: "2026-03-31T04:28:00Z"
+  v2_cutover: "2026-04-28T11:02:00Z"         # 新旧交易所合约的分界；之后手续费已含在 usdc_size 里
+  # 费率项由市场的 feeType 决定（q = p × (1 - p)）
+  rate_terms:
+    crypto_15_min: {coef: "0.25", power: 2}
+    crypto_fees: {coef: "0.25", power: 2}
+    crypto_fees_v2: {coef: "0.072", power: 1}
+  # 仅用于复核（这些类别的吃单卖出一律以链上回执为准）
+  reference_terms:
+    sports_fees: {coef: "0.0175", power: 1}
+    sports_fees_v2: {coef: "0.03", power: 1}
+    culture_fees: {coef: "0.05", power: 1}
+    weather_fees: {coef: "0.05", power: 1}
+  rebate_flag_from: "2026-01-08T00:00:00Z"   # 这之后的 5、15 分钟市场：makerRebatesFeeShareBps 为空就是没有收费
+
+pnl:
+  dust_shares: "0.000001"
+  share_check_tolerance: "0.001"
+
+reconcile:
+  total_error_pct: 1.0          # 总额误差上限（%）
+  small_total_usdc: 100         # 官方盈亏绝对值不到这个数时，改为相差 <= small_abs_usdc
+  small_abs_usdc: 1.0
+  share_le_1_min: 0.95          # 差额 <= 1 USDC 的市场占比下限
+  share_le_5_min: 0.999         # 差额 <= 5 USDC 的市场占比下限
+  explain_top: 10
+  explain_max_txs: 1500         # 一个市场的交易超过这个数就不逐笔取回执重算
+
+screen:
+  max_fills_full: 500000
+  leaderboard_top: 100
+  from_markets_top_wallets: 200
+  full_history_max_wallets: 15
+  target_selected: 5
+  threads: 4
+  presets:
+    v2:
+      window_days: 180
+      min_window_days: 60
+      min_trades: 200
+      min_sells: 80
+      min_realized_profit: 1000
+      min_win_rate: 0.55
+      max_drawdown: 0.35
+      review_external_inflow: 5000
+      review_external_ratio: 0.5
+      low_risk_concentration: 0.25
+    v1:
+      min_trades: 30
+      min_active_days: 20
+      min_markets: 3
+      weights: {return_rate: 0.35, profit_factor: 0.25, stability: 0.15, risk_inverse: 0.15, capital_efficiency: 0.10}
+    crypto15m:
+      timeframe: "15m"
+      window_days: 365
+      min_profit: 50000
+      min_daily_trades: 10
+      min_win_rate: 0.60
+      max_drawdown: 0.20
+      extra_windows: [180, 90]
+    crypto5m:
+      timeframe: "5m"
+      window_days: 365
+      min_profit: 50000
+      min_daily_trades: 10
+      min_win_rate: 0.60
+      max_drawdown: 0.20
+      extra_windows: [180, 90]
+  drawdown_min_peak: 1000       # 峰值不到这个数的阶段只列回撤额、不算百分比
+  coins: ["btc", "eth", "sol", "xrp", "doge", "bnb", "hype"]
+
+export:
+  formats: ["csv", "parquet"]
+
+schedule:
+  state_file: "schedule_state.json"
+  alert_command: ""             # 任务失败时调用；参数：任务名、退出码、日志路径
+  jobs: []
+  # - {name: "daily-wallets", every_minutes: 1440, command: ["run", "0x0000000000000000000000000000000000000001", "--since", "7d"]}

@@ -1,0 +1,138 @@
+{
+  "wallet": "0x788f2cceaa0ff7d7039f1810a1659fe9efe4801b",
+  "passed": true,
+  "started_at_utc": "2026-12-24T06:56:44+00:00",
+  "finished_at_utc": "2026-12-24T06:57:15+00:00",
+  "pm_data_version": "0.0.0",
+  "python": "3.12.3",
+  "platform": "Linux",
+  "command": "pm-data run 0x788f2cceaa0ff7d7039f1810a1659fe9efe4801b --seed 20261224 --format csv,json,jsonl,parquet",
+  "exit_code": 0,
+  "numbers": {
+    "fills": 2158,
+    "markets": 1686,
+    "official_trade_count": 2158,
+    "official_markets": 1686,
+    "fees_usdc": "72.313890",
+    "total_pnl_fifo": "0.544548",
+    "income": "10.000000",
+    "official_position_pnl": "0.54955",
+    "official_economic_pnl": "10.54955",
+    "cash_check": "passed",
+    "cash_check_points": 22,
+    "chain_sample_ok": 60,
+    "chain_sample_checked": 60,
+    "reconcile_verdict": "达标",
+    "export_rows": {
+      "trades": 2158,
+      "transfers": 1358,
+      "positions": 1734,
+      "prices": 397,
+      "pnl_summary": 1686
+    }
+  },
+  "checks": [
+    {
+      "step": "0 环境",
+      "check": "接口与节点可用",
+      "passed": true,
+      "detail": "pm-data doctor 退出码 0"
+    },
+    {
+      "step": "1 全量获取",
+      "check": "三个数据流都拉取完成",
+      "passed": true,
+      "detail": "activity 3489 行；trades_all 2158 行；trades_taker 2158 行"
+    },
+    {
+      "step": "1 全量获取",
+      "check": "从最早的历史开始",
+      "passed": true,
+      "detail": "覆盖起点为最早（start=1）"
+    },
+    {
+      "step": "2 事件提取",
+      "check": "两个成交接口逐笔配对",
+      "passed": true,
+      "detail": "activity 的 TRADE 2158 行，trades 2158 行，配不上 0 行"
+    },
+    {
+      "step": "3 交易重建",
+      "check": "每笔成交都有角色",
+      "passed": true,
+      "detail": "成交 2158 笔：吃单 2158，挂单 0"
+    },
+    {
+      "step": "3 交易重建",
+      "check": "账本自检",
+      "passed": true,
+      "detail": "{\"identity\": true, \"no_negative_positions\": true, \"fifo_equals_avg\": true, \"series_matches_total\": true}"
+    },
+    {
+      "step": "4 校验",
+      "check": "成交笔数对官方",
+      "passed": true,
+      "detail": "我方 2158，官方 2158"
+    },
+    {
+      "step": "4 校验",
+      "check": "市场数对官方",
+      "passed": true,
+      "detail": "我方 1686，官方 1686"
+    },
+    {
+      "step": "4 校验",
+      "check": "份额核对",
+      "passed": true,
+      "detail": "比较 1734 个代币，一致 1734，我方偏小 0"
+    },
+    {
+      "step": "4 校验",
+      "check": "现金余额核对（链上）",
+      "passed": true,
+      "detail": "passed，22 个时间点，最大差额 0.000000 USDC"
+    },
+    {
+      "step": "4 校验",
+      "check": "链上抽样",
+      "passed": true,
+      "detail": "抽 60 笔，一致 60，节点失败 0，角色 40/40"
+    },
+    {
+      "step": "4 校验",
+      "check": "与官方逐市场对账",
+      "passed": true,
+      "detail": "达标；1686 个市场，差额 ≤1 USDC 100.00%；我方盈亏 0.544548，官方 position_pnl 0.54955"
+    },
+    {
+      "step": "4 校验",
+      "check": "手续费对官方",
+      "passed": true,
+      "detail": "我方 72.313890，官方 fees_paid 72.31389"
+    },
+    {
+      "step": "5 输出文件",
+      "check": "五类文件 × 四种格式",
+      "passed": true,
+      "detail": "齐全"
+    },
+    {
+      "step": "6 字段",
+      "check": "标准字段",
+      "passed": true,
+      "detail": "含 chain_id、event_index、maker、taker、source、recon_status"
+    },
+    {
+      "step": "6 字段",
+      "check": "运行清单",
+      "passed": true,
+      "detail": "20261224T065646Z-788f2cce.json"
+    },
+    {
+      "step": "7 流程",
+      "check": "pm-data run 的退出码",
+      "passed": true,
+      "detail": "退出码 0"
+    }
+  ]
+}
