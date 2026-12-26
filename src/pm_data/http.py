@@ -25,11 +25,12 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
 from pm_data.config import Config
-from pm_data.log import get_logger, log_event, redact
+from pm_data.log import get_logger, hide_address, log_event, mask_params, mask_url, redact, redact_env
 from pm_data.progress import PROGRESS
 
 log = get_logger("http")
@@ -112,6 +113,11 @@ def parse_retry_after(value: str | None, now: float | None = None) -> float | No
     return max(0.0, dt.timestamp() - now)
 
 
+def shown_url(method: str, url: str) -> str:
+    """日志、异常和归档里怎样写这个地址。JSON-RPC（POST）的节点地址常把密钥放在路径或查询串里：只写主机名。"""
+    return (urlsplit(url).hostname or "rpc") if method == "POST" else url
+
+
 def params_hash(endpoint: str, params: dict[str, Any] | None) -> str:
     blob = json.dumps({"endpoint": endpoint, "params": params or {}}, sort_keys=True, default=str)
     return hashlib.sha1(blob.encode()).hexdigest()[:16]
@@ -162,9 +168,10 @@ class RawArchive:
         now = datetime.now(timezone.utc)
         safe_ep = endpoint.strip("/").replace("/", "_") or "root"
         d = self.root / (source or "unknown") / safe_ep / now.strftime("%Y-%m-%d")
+        body = redact_env(body)                    # 响应把密钥原样带回来时也不存；其余内容一字不改
         digest = hashlib.sha256(body.encode()).hexdigest()
-        rec = {"fetched_at_utc": now.isoformat(), "url": redact(url), "params": params, "status": status,
-               "sha256": digest, "body": body}
+        rec = {"fetched_at_utc": now.isoformat(), "url": redact(mask_url(url)), "params": mask_params(params),
+               "status": status, "sha256": digest, "body": body}
         with self._lock:
             if self._writes % 200 == 0:
                 ensure_free_space(self.root, self.min_free_gb)
@@ -257,6 +264,7 @@ class ApiClient:
         self.requests_made = 0
         headers = {"User-Agent": cfg.get("project.user_agent", "pm-data"), "Accept": "application/json",
                    "Accept-Encoding": "gzip"}
+        self._headers, self._transport = headers, transport
         # trust_env=True：从环境变量读取 HTTP_PROXY / HTTPS_PROXY
         self.client = httpx.Client(timeout=self.timeout, headers=headers, transport=transport, trust_env=True,
                                    follow_redirects=True)
@@ -273,25 +281,48 @@ class ApiClient:
 
     def request(self, method: str, url: str, *, params: Any = None, json_body: Any = None,
                 rate_group: str = "default", source: str = "", endpoint: str = "",
-                max_retries: int | None = None, timeout: float | None = None, archive: bool = True) -> FetchResult:
+                max_retries: int | None = None, timeout: float | None = None, archive: bool = True,
+                headers: dict | None = None, raw: bool = False, stateless: bool = False) -> FetchResult:
+        """限速、重试之后返回解析好的 JSON。raw=True 时不解析，payload 是响应的原文（取网页用）；
+        headers 只作用于这一次请求（覆盖同名的默认请求头）。
+        stateless=True：用一个单独的、用完就关的客户端发这次请求（取网页用）。它不带平时那个客户端里的 Cookie，
+        对方设置的 Cookie 也不留下，之后的任何请求都不会带着它。"""
         if method not in ("GET", "POST"):
             raise ValueError("only GET (REST) and POST (read-only JSON-RPC) are allowed")
+        if stateless:
+            http = httpx.Client(timeout=self.timeout, headers=self._headers, transport=self._transport,
+                                trust_env=True, follow_redirects=True)
+            try:
+                return self._request(http, method, url, params, json_body, rate_group, source, endpoint, max_retries,
+                                     timeout, archive, headers, raw, forget_cookies=True)
+            finally:
+                http.close()
+        return self._request(self.client, method, url, params, json_body, rate_group, source, endpoint, max_retries,
+                             timeout, archive, headers, raw)
+
+    def _request(self, http: httpx.Client, method: str, url: str, params: Any, json_body: Any, rate_group: str,
+                 source: str, endpoint: str, max_retries: int | None, timeout: float | None, archive: bool,
+                 headers: dict | None, raw: bool, forget_cookies: bool = False) -> FetchResult:
         retries = self.max_retries if max_retries is None else max_retries
         limiter = self.limiters.get(rate_group)
+        shown = shown_url(method, url)
         attempt = 0
         while True:
             limiter.acquire()
             self.requests_made += 1
+            if forget_cookies:
+                http.cookies.clear()                  # 重试时也不带上一次应答设置的 Cookie
             try:
-                resp = self.client.request(method, url, params=params, json=json_body,
-                                           timeout=timeout if timeout is not None else self.timeout)
+                resp = http.request(method, url, params=params, json=json_body, headers=headers,
+                                    timeout=timeout if timeout is not None else self.timeout)
             except httpx.TransportError as exc:
+                why = str(exc).replace(url, shown)
                 if attempt >= retries:
-                    raise HttpError(f"transport error after {attempt + 1} attempts: {type(exc).__name__}: {exc}",
-                                    url=url) from exc
+                    raise HttpError(f"transport error after {attempt + 1} attempts: {type(exc).__name__}: {why}",
+                                    url=shown) from exc
                 delay = self.backoff_delay(attempt)
-                log_event(log, "transport error, retrying", url=url, attempt=attempt, delay=round(delay, 2),
-                          err=str(exc))
+                log_event(log, "transport error, retrying", url=shown, attempt=attempt, delay=round(delay, 2),
+                          err=why)
                 self.sleep(delay)
                 attempt += 1
                 continue
@@ -299,42 +330,66 @@ class ApiClient:
             if status in self.retry_statuses:
                 ra = parse_retry_after(resp.headers.get("retry-after")) if self.honor_retry_after else None
                 if attempt >= retries:
-                    raise HttpError(f"HTTP {status} after {attempt + 1} attempts", status, url, resp.text[:300], ra)
+                    raise HttpError(f"HTTP {status} after {attempt + 1} attempts", status, shown, resp.text[:300], ra)
                 # 服务端给了 Retry-After 就至少等那么久；连续失败时再按指数退避加长，不硬闯
                 delay = self.backoff_delay(attempt) if ra is None else max(ra, self.backoff_delay(attempt))
                 if ra is not None and ra > self.max_retry_after:
-                    raise HttpError(f"HTTP {status}: Retry-After {delay:.0f}s exceeds max", status, url,
+                    raise HttpError(f"HTTP {status}: Retry-After {delay:.0f}s exceeds max", status, shown,
                                     resp.text[:300], ra)
-                log_event(log, "retryable status", url=url, status=status, attempt=attempt, delay=round(delay, 2))
+                log_event(log, "retryable status", url=shown, status=status, attempt=attempt, delay=round(delay, 2))
                 self.sleep(delay)
                 attempt += 1
                 continue
             if status >= 400:
-                raise HttpError(f"HTTP {status} for {url}", status, url, resp.text[:300])
+                raise HttpError(f"HTTP {status} for {shown}", status, shown, resp.text[:300])
             text = resp.text
-            try:
-                payload = loads(text)
-            except ValueError as exc:
-                raise HttpError(f"non-JSON response from {url}", status, url, text[:300]) from exc
-            ref = None
+            if raw:
+                payload = text
+            else:
+                try:
+                    payload = loads(text)
+                except ValueError as exc:
+                    raise HttpError(f"non-JSON response from {shown}", status, shown, text[:300]) from exc
+            ref, final = None, shown_url(method, str(resp.url))
             if archive and self.archive is not None:
-                ref = self.archive.write(source, endpoint, str(resp.url), _plain(params if method == "GET" else json_body),
+                ref = self.archive.write(source, endpoint, final, _plain(params if method == "GET" else json_body),
                                          status, text)
-            return FetchResult(payload, status, redact(str(resp.url)), params, ref, datetime.now(timezone.utc),
-                               attempt + 1)
+            return FetchResult(payload, status, redact(final), params, ref, datetime.now(timezone.utc), attempt + 1)
 
     def get(self, ep: Endpoint, params: dict | None = None, **kw) -> FetchResult:
         return self.request("GET", ep.url(), params=query(params), rate_group=ep.rate_group, source=ep.api,
                             endpoint=ep.path, **kw)
 
     def probe(self, url: str, params: dict | None = None, timeout: float = 8.0, method: str = "GET",
-              json_body: Any = None) -> tuple[bool, int | None, str]:
-        """只试一次，不重试，不归档。`doctor` 用。"""
+              json_body: Any = None, chain_id: int | None = None) -> tuple[bool, int | None, str]:
+        """只试一次，不重试，不归档。`doctor` 用。应答里要真的有结果：报错、网页也会用 HTTP 200 回答，问节点（JSON-RPC）时看有没有
+        result，问别的接口时看是不是 JSON。给了 chain_id，结果（eth_chainId）还要正好是这条链。返回的说明里没有地址里的任何一段。"""
+        ok, status, why = self._probe(url, params, timeout, method, json_body, chain_id)
+        return ok, status, redact(hide_address(why, url))[:200]
+
+    def _probe(self, url: str, params: dict | None, timeout: float, method: str, json_body: Any,
+               chain_id: int | None) -> tuple[bool, int | None, str]:
         try:
             r = self.client.request(method, url, params=params, json=json_body, timeout=timeout)
-            return (r.status_code < 400, r.status_code, "" if r.status_code < 400 else r.text[:120])
+            if r.status_code >= 400:
+                return (False, r.status_code, r.text[:2000])
+            try:
+                doc = r.json()
+            except ValueError:
+                doc = None
+            if not (isinstance(json_body, dict) and json_body.get("jsonrpc")):
+                return (True, r.status_code, "") if doc is not None else (False, r.status_code, "应答不是 JSON（可能是网页）")
+            doc = doc if isinstance(doc, dict) else {}
+            err = doc.get("error")
+            if err:
+                return (False, r.status_code, "节点报错：" + str(err.get("message") if isinstance(err, dict) else err)[:2000])
+            if not str(doc.get("result") or "").startswith("0x"):
+                return (False, r.status_code, "应答不是 JSON-RPC 的结果")
+            if chain_id is not None and int(doc["result"], 16) != chain_id:
+                return (False, r.status_code, f"链号是 {int(doc['result'], 16)}，不是 {chain_id}")
+            return (True, r.status_code, "")
         except Exception as exc:  # noqa: BLE001 - doctor 不能崩溃
-            return (False, None, redact(f"{type(exc).__name__}: {exc}")[:200])
+            return (False, None, f"{type(exc).__name__}: {str(exc).replace(url, shown_url(method, url))}")
 
     # -- 游标翻页
     def _record(self, ep: Endpoint, key: dict, page: int, cursor: str, rows: int, status: str,
@@ -362,11 +417,13 @@ class ApiClient:
 
     def paginate(self, ep: Endpoint, params: dict | None = None, *, page_size: int | None = None,
                  resume: bool = False, checkpoint: dict | None = None, max_pages: int | None = None,
-                 items_field: str = "data") -> Iterator[Page]:
+                 items_field: str = "data", retries: Callable[[], int | None] | None = None) -> Iterator[Page]:
         """不透明游标翻页（Data API v2 的 {data, pagination} 结构）。
 
         resume=True 时用请求记录续传：已完成的不再取；中断的从记录的游标继续；出错的从失败那一页继续。
-        checkpoint：只用来区分不同任务、不发给服务器的键（例如快照编号）。
+        checkpoint：只用来区分不同任务、不发给服务器的键（例如快照编号）。给出时，从头翻之前先记一笔，更早那次翻页留下的
+        断点从这时起就作废：等第一页存好才作废的话，在那之前中断，下一次续传接的还是更早的游标。
+        retries：每取一页之前问一次“这一页最多重试几次”（None：用 http.max_retries）。
         一页只有在调用方取下一页时才记为完成，所以调用方要在两次取页之间把这一页存好。"""
         params = query(params) or {}
         key = {**_plain(params), **(checkpoint or {})}
@@ -374,6 +431,8 @@ class ApiClient:
         action, cursor, page_no = self._resume_state(ep, key, resume)
         if action == "skip":
             return
+        if action == "start" and checkpoint:
+            self._record(ep, key, 0, "", 0, "start")
         fetched = 0
         resumed = action == "continue"
         while True:
@@ -382,7 +441,7 @@ class ApiClient:
             if cursor:
                 q["cursor"] = cursor
             try:
-                res = self.get(ep, q)
+                res = self.get(ep, q, max_retries=retries() if retries else None)
             except HttpError as exc:
                 if resumed and fetched == 0 and exc.status_code is not None and 400 <= exc.status_code < 500:
                     # 存下来的游标被服务端拒绝了（过期或格式换了）：不能拿它反复重试，从第一页重新翻

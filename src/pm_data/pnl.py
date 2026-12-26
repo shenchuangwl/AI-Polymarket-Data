@@ -23,6 +23,7 @@ from typing import Any, Iterable
 
 from pm_data.clean import D0, D1, q6
 
+HALF = Decimal("0.5")
 EXTERNAL = {"DEPOSIT", "WITHDRAWAL", "ERC20_TRANSFER"}
 INCOME_TYPES = {"REWARD", "MAKER_REBATE", "TAKER_REBATE", "REFERRAL_REWARD", "YIELD"}
 # 同一秒内事件的先后：先入金和取得份额，再卖出、合并、赎回，最后出金
@@ -51,8 +52,11 @@ class Event:
     legs: list | None = None        # CONVERSION：[(token, 份额净变动)]，现金净额放在 usdc×sign
     flags: str = ""
     seq: int = 0
+    pos: int | None = None          # 链上的先后（区块、交易序号排出的序号）；给出时同一秒内严格按它排
 
     def order_key(self) -> tuple:
+        if self.pos is not None:
+            return (self.ts, -1, self.pos, "", self.seq)
         k = self.kind
         if k in ("ERC20_TRANSFER", "ERC1155_TRANSFER"):
             k += "_IN" if self.sign > 0 else "_OUT"
@@ -175,10 +179,10 @@ def infer_unlisted_splits(events: list[Event], cond_tokens: dict[str, list[str]]
             elif e.kind == "SELL" and tok in bal:
                 bal[tok] -= e.qty
             elif e.kind == "CTF_SPLIT":
-                for t in toks:
+                for t in ([tok] if tok in bal else toks):
                     bal[t] += e.qty
             elif e.kind == "CTF_MERGE":
-                for t in toks:
+                for t in ([tok] if tok in bal else toks):
                     bal[t] -= e.qty
             elif e.kind == "CTF_REDEEM":
                 t = tok if tok in bal else (toks[e.outcome_index] if e.outcome_index in (0, 1) else None)
@@ -202,9 +206,11 @@ def infer_unlisted_splits(events: list[Event], cond_tokens: dict[str, list[str]]
 
 def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None = None,
                neg_risk: set[str] | None = None, infer_splits: bool = True,
-               dust: Decimal = Decimal("0.000001")) -> LedgerOutput:
-    """处理一个钱包的一批事件（通常是若干个市场）。cond_tokens：条件编号 -> 代币列表（按 outcome_index）。"""
+               dust: Decimal = Decimal("0.000001"), final: dict[str, Decimal] | None = None) -> LedgerOutput:
+    """处理一个钱包的一批事件（通常是若干个市场）。cond_tokens：条件编号 -> 代币列表（按 outcome_index）。
+    final：已知的结算价，代币 -> 每份得多少。"""
     cond_tokens = cond_tokens or {}
+    final = final or {}
     events = list(events)
     out = LedgerOutput()
     if infer_splits and cond_tokens:
@@ -231,10 +237,11 @@ def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None
         return st
 
     def row(e: Event, etype: str, token: str | None, cash: Decimal, shares: Decimal, r_fifo: Decimal = D0,
-            r_avg: Decimal = D0, category: str = "trading", flags: str = "") -> None:
+            r_avg: Decimal = D0, category: str = "trading", flags: str = "", price: Decimal | None = None) -> None:
         out.rows.append({"ts": e.ts, "event_type": etype, "subtype": e.subtype, "tx_hash": e.tx,
                          "condition_id": e.cid or (token_cid.get(token) if token else None), "token_id": token,
-                         "cash_delta": cash, "share_delta": shares, "price": e.price, "fee_usdc": e.fee,
+                         "cash_delta": cash, "share_delta": shares, "price": e.price if price is None else price,
+                         "fee_usdc": e.fee,
                          "realized_fifo": r_fifo, "realized_avg": r_avg,
                          "position_after": books[token].position if token else None, "category": category,
                          "evidence_ref": e.ref, "flags": ",".join(x for x in (e.flags, flags) if x)})
@@ -302,7 +309,7 @@ def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None
             close(e, "SELL", e.cid, rf, ra, e.qty, e.usdc, pieces, merge_key=False)
             row(e, "TRADE_FILL", e.token, e.usdc, -e.qty, rf, ra, flags=flag)
         elif k == "CTF_SPLIT":
-            toks = [str(t) for t in (cond_tokens.get(e.cid) or [])]
+            toks = [e.token] if e.token else [str(t) for t in (cond_tokens.get(e.cid) or [])]
             if not toks:
                 out.anomalies.append({"kind": "unknown_token_id", "severity": "error", "condition_id": e.cid,
                                       "token_id": None, "tx_hash": e.tx, "ts": e.ts, "amount": e.qty,
@@ -319,7 +326,7 @@ def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None
                 st.split_cost += part
                 row(e, "CTF_SPLIT", t, -part, e.qty)
         elif k == "CTF_MERGE":
-            toks = [str(t) for t in (cond_tokens.get(e.cid) or [])]
+            toks = [e.token] if e.token else [str(t) for t in (cond_tokens.get(e.cid) or [])]
             if not toks:
                 out.anomalies.append({"kind": "unknown_token_id", "severity": "error", "condition_id": e.cid,
                                       "token_id": None, "tx_hash": e.tx, "ts": e.ts, "amount": e.qty,
@@ -365,9 +372,29 @@ def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None
                 out.counts["redeems"] += 1
                 continue
             if not tok:
+                held = [(t, books[t].position) for t in toks if books[t].position > 0]
                 if e.outcome_index is not None and 0 <= e.outcome_index < len(toks):
                     tok = toks[e.outcome_index]
                     cleared_other = True
+                elif (len(toks) == 2 and held and abs(sum(q for _, q in held) / 2 - e.usdc) <= len(held) * dust
+                      and all(final.get(t, HALF) == HALF for t in toks)):
+                    # 按 50/50 作废的市场：接口给的 outcome_index 是 999、没有代币编号，size 填的是现金。一次赎回烧掉两侧的全部持仓，
+                    # 每份得 0.5（每侧不到最小单位的零头舍去）。现金正好是持仓的一半、已知的结算价也不是别的数，才这样入账；
+                    # 对不上的照旧记成无法识别，不猜
+                    cash_left = e.usdc
+                    for i, (t, q) in enumerate(held):
+                        part = cash_left if i == len(held) - 1 else q6(q / 2)
+                        cash_left -= part
+                        st = touch(t, e.cid, e.ts)
+                        _, fc, ac, pieces = books[t].remove(q, e.ts)
+                        st.redeemed += q
+                        st.redeem_proceeds += part
+                        st.realized_fifo += part - fc
+                        st.realized_avg += part - ac
+                        close(e, "REDEEM", e.cid, part - fc, part - ac, q, part, pieces, merge_key=True)
+                        row(e, "CTF_REDEEM", t, part, -q, part - fc, part - ac, category="settlement", flags="voided_half")
+                    out.counts["redeems"] += 1
+                    continue
                 else:
                     out.anomalies.append({"kind": "unknown_token_id", "severity": "error", "condition_id": e.cid,
                                           "token_id": None, "tx_hash": e.tx, "ts": e.ts, "amount": e.qty,
@@ -404,34 +431,40 @@ def run_ledger(events: Iterable[Event], cond_tokens: dict[str, list[str]] | None
             legs = e.legs or []
             cost_f = cost_a = D0
             gains = [(t, q) for t, q in legs if q > 0]
-            for t, q in legs:
-                if q < 0:
-                    st = touch(t, token_cid.get(t), e.ts)
-                    matched, fc, ac, pieces = books[t].remove(-q, e.ts)
-                    flag = shortfall(e, t, -q, matched, "转换")
-                    cost_f += fc
-                    cost_a += ac
-                    st.transfer_out += -q
-                    row(e, "CONVERSION", t, D0, q, flags=flag)
+            given = [(t, -q) for t, q in legs if q < 0]
+            for t, q in given:
+                st = touch(t, token_cid.get(t), e.ts)
+                matched, fc, ac, pieces = books[t].remove(q, e.ts)
+                flag = shortfall(e, t, q, matched, "转换")
+                cost_f += fc
+                cost_a += ac
+                st.transfer_out += q
+                row(e, "CONVERSION", t, D0, -q, flags=flag, price=fc / q)
             cash = e.usdc * e.sign
-            if gains:
-                # 换出份额的成本（有现金返还时先减去现金）平均分给得到的每个代币，官方也是这样分的。
-                # 返还的现金超过成本时，超出的部分是已实现盈利，得到的代币成本记 0
-                basis_f, basis_a = cost_f - cash, cost_a - cash
-                gain_f, gain_a = max(-basis_f, D0), max(-basis_a, D0)
-                each_f, each_a = max(basis_f, D0) / len(gains), max(basis_a, D0) / len(gains)
-                for t, q in gains:
-                    st = touch(t, token_cid.get(t), e.ts)
-                    books[t].add(q, each_f, e.ts, avg_cost_total=each_a)
-                    st.transfer_in += q
-                    row(e, "CONVERSION", t, D0, q)
-                row(e, "CONVERSION", None, cash, D0, gain_f, gain_a, flags="cash_leg")
-                T["conversion_realized_fifo"] += gain_f
-                T["conversion_realized_avg"] += gain_a
-            else:
-                row(e, "CONVERSION", None, cash, D0, cash - cost_f, cash - cost_a, flags="cash_leg")
-                T["conversion_realized_fifo"] += cash - cost_f
-                T["conversion_realized_avg"] += cash - cost_a
+            # 换出份额的成本先由返还的现金抵掉，剩下的平均分给得到的每个代币，官方也是这样分的。
+            # 现金超过成本的部分是已实现盈利，得到的代币成本记 0；什么代币都没得到时，现金与成本的差全部是已实现盈亏
+            left_f, left_a = cost_f - cash, cost_a - cash
+            gain_f, gain_a = (max(-left_f, D0), max(-left_a, D0)) if gains else (-left_f, -left_a)
+            for t, q in gains:
+                each_f, each_a = max(left_f, D0) / len(gains), max(left_a, D0) / len(gains)
+                st = touch(t, token_cid.get(t), e.ts)
+                books[t].add(q, each_f, e.ts, avg_cost_total=each_a)
+                st.transfer_in += q
+                row(e, "CONVERSION", t, D0, q, price=each_f / q)
+            row(e, "CONVERSION", None, cash, D0, gain_f, gain_a, flags="cash_leg")
+            if gain_f or gain_a:
+                # 平均记到换出的每个代币上（除不尽的零头归最后一个）：逐市场的盈亏、平仓记录和每日曲线加起来才等于总额
+                onto = given or gains
+                rest = [gain_f, gain_a, cash]
+                for n, (t, q) in zip(range(len(onto), 0, -1), onto):
+                    part = [x if n == 1 else q6(x / n) for x in rest]
+                    rest = [x - y for x, y in zip(rest, part)]
+                    stats[t].realized_fifo += part[0]
+                    stats[t].realized_avg += part[1]
+                    close(e, "CONVERSION", token_cid.get(t), part[0], part[1], q, part[2], [], merge_key=True)
+                if not onto:
+                    T["conversion_realized_fifo"] += gain_f
+                    T["conversion_realized_avg"] += gain_a
             out.counts["conversions"] += 1
         elif k in ("DEPOSIT", "WITHDRAWAL", "ERC20_TRANSFER"):
             sgn = 1 if k == "DEPOSIT" else (-1 if k == "WITHDRAWAL" else e.sign)

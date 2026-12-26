@@ -1,4 +1,4 @@
-"""代码复查发现的问题，各有一个先失败后通过的测试。SYNTHETIC TEST FIXTURE。"""
+"""几处改正过的行为，各有一个修复前会失败的测试。SYNTHETIC TEST FIXTURE。"""
 from __future__ import annotations
 
 import json
@@ -41,7 +41,11 @@ def test_still_trading_wallet_is_not_incomplete_because_of_the_last_ten_minutes(
     rep = dq.integrity(e.storage, e.cfg, ex.wallet, None, pairing)
     assert rep["counts"]["result"] != "less", rep["counts"]
     assert rep["shares"]["ours_smaller"] == [] and rep["shares"]["only_official"] == []
-    assert rep["shares"]["stale"] == 2 and rep["complete"], rep["problems"]
+    assert rep["shares"]["stale"] == 2
+    # 不算缺数据，但笔数也就没有比过：现金余额核对通过之后才算完整
+    assert rep["status"] == "pending_cash_check" and not rep["complete"] and len(rep["problems"]) == 1, rep["problems"]
+    rep = dq.integrity(e.storage, e.cfg, ex.wallet, None, pairing, {"status": "passed"})
+    assert rep["status"] == "complete" and rep["complete"] and rep["problems"] == [], rep["problems"]
     e.storage.close()
 
 
@@ -112,13 +116,13 @@ def test_official_error_needs_a_flat_position_or_a_confirmed_settlement(cfg, ex)
     e = make_env(cfg, ex)
     run_pipeline(e, ex.wallet)
     v = ChainVerifier(e.cfg, e.storage, e.chain, ex.wallet, "t1")
-    assert v.explain_market(c, [c], False)["verdict"] == "unexplained"
+    assert v.explain_market(c, [c], False, D(-5))["verdict"] == "unexplained"
     v.tokens_fn = lambda condition: [{"token_id": t, "resolved": True, "final_price": p}
                                      for t, p in zip(ex.tokens(c), (0, 1))]
-    assert v.explain_market(c, [c], False)["verdict"] == "official_error"     # 结算价经另一个接口确认
+    assert v.explain_market(c, [c], False, D(-5))["verdict"] == "official_error"     # 结算价经另一个接口确认
     v.tokens_fn = lambda condition: [{"token_id": t, "resolved": True, "final_price": p}
                                      for t, p in zip(ex.tokens(c), (1, 0))]
-    assert v.explain_market(c, [c], False)["verdict"] == "unexplained"        # 另一个接口说的不一样
+    assert v.explain_market(c, [c], False, D(-5))["verdict"] == "unexplained"        # 另一个接口说的不一样
     e.storage.close()
 
 
@@ -354,7 +358,7 @@ class _ScreenApp:
 
 def test_quick_screen_reads_positions_only_when_they_can_change_the_outcome(cfg, ex):
     """快速筛：v2 用官方统计和每日曲线就够了，不读持仓；短周期预设要读持仓，但成交超过规模上限的钱包
-    （反正不会拉全量）直接标 too_large_for_full_history，不去翻它的上百页持仓。"""
+    （反正不会拉全量）不去翻它的上百页持仓：改走近期口径，只发一次官方每日曲线的请求。"""
     from pm_data.screening import quick_screen
     c = ex.market(1, "btc-updown-5m-1780000200")
     ex.deposit(T0 + 1, 100)
@@ -376,12 +380,15 @@ def test_quick_screen_reads_positions_only_when_they_can_change_the_outcome(cfg,
     ex.calls.clear()
     r = quick_screen(app, ex.wallet, "crypto5m", small.get("screen.presets")["crypto5m"], None, None)
     assert not [p for p, q in ex.calls if p == "/v2/positions"]
-    assert r["status"] == "needs_review" and r["reason_codes"] == ["too_large_for_full_history"]
+    # 原来在这里直接标 needs_review / too_large_for_full_history；现在改走近期口径：
+    # 这个钱包最近 30 天没有成交，所以是 rejected / no_trades_in_recent_window
+    assert r["status"] == "rejected" and r["reason_codes"] == ["no_trades_in_recent_window"]
+    assert r["basis"] == "recent_30d" and [q["interval"] for p, q in ex.calls if p == "/v2/user-pnl"] == ["1m"]
     e.storage.close()
 
 
 def test_last_trade_window_marks_only_idle_wallets_as_stopped(cfg, ex, monkeypatch):
-    """--as-of last-trade：最后一次成交在几天以前才算“已停止交易”；今天还在成交的钱包不能这样标（实测 0xd44e…）。"""
+    """--as-of last-trade：最后一次成交在几天以前才算“已停止交易”；今天还在成交的钱包不能这样标。"""
     from types import SimpleNamespace
 
     import pm_data.screening as screening

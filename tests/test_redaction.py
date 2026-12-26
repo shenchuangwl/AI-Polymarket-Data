@@ -50,3 +50,22 @@ def test_manifest_args_are_redacted(monkeypatch, cfg, ex):
     text = path.read_text(encoding="utf-8")
     assert "FAKEKEY" not in text and '"since": "all"' in text
     e.storage.close()
+
+
+def test_registered_env_names_and_the_key_part_of_a_node_address_are_redacted(monkeypatch):
+    """扫描节点的地址可以来自任意名字的环境变量：登记之后同样隐去。节点报错时常常只把密钥那一段带回来，单独出现也隐去；
+    地址里别的部分（主机名、短的路径段）不动。"""
+    from pm_data.log import redact_env, register_secret_env
+    key = "FAKEKEY" + "1234567890"
+    monkeypatch.setenv("MY_OWN_NODE", f"https://polygon-mainnet.example-rpc.invalid/v2/{key}")
+    text = f"POST https://polygon-mainnet.example-rpc.invalid/v2/{key} failed"
+    assert key in redact_env(text)                             # 没登记之前认不出来
+    register_secret_env("MY_OWN_NODE")
+    assert redact(text) == "POST <redacted:MY_OWN_NODE> failed"
+    assert redact(f"project {key} is over its quota") == "project <redacted:MY_OWN_NODE> is over its quota"
+    assert redact_env("polygon-mainnet.example-rpc.invalid /v2/ is up") == "polygon-mainnet.example-rpc.invalid /v2/ is up"
+    monkeypatch.setenv("MY_OWN_NODE", f"https://lb.example-rpc.invalid/ogrpc?network=polygon&dkey={key}")
+    assert redact_env(f"bad dkey {key}, network polygon") == "bad dkey <redacted:MY_OWN_NODE>, network polygon"
+    # 固定名单里的变量同样按这个规则：只出现密钥那一段也隐去
+    monkeypatch.setenv("POLYGON_RPC_URL", FAKE_RPC)
+    assert "FAKEKEY" not in redact(f"invalid project id {FAKE_RPC.rsplit('/', 1)[1]}")

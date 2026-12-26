@@ -159,6 +159,17 @@ class Storage:
             self._run("DELETE FROM feed_state WHERE wallet = ? AND feed = ?", [wallet, feed])
             self.insert_rows("feed_state", [cur])
 
+    # ------------------------------------------------------------------ 构建做到哪一步
+    def build_state(self, wallet: str) -> dict | None:
+        rows = self.dicts("SELECT * FROM build_state WHERE wallet = ?", [wallet])
+        return rows[0] if rows else None
+
+    def save_build_state(self, wallet: str, **fields: Any) -> None:
+        """只改写出来的几项。一条语句做完：在任何时刻被杀，这一行要么是改之前的，要么是改之后的，不会没有了。"""
+        names = list(fields)
+        self.execute(f"INSERT INTO build_state (wallet, {', '.join(names)}) VALUES (?{', ?' * len(names)}) ON CONFLICT (wallet) "
+                     f"DO UPDATE SET {', '.join(f'{n} = excluded.{n}' for n in names)}", [wallet, *fields.values()])
+
 
 class DuckFetchLog:
     """把请求记录写进 DuckDB 的 fetch_log（来源可追溯 + 游标断点）。"""

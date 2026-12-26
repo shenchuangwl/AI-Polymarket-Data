@@ -18,6 +18,20 @@ from tests.fixtures.fakeapi import NOW, FakeExchange  # noqa: E402
 FAST = {"capacity": 10000, "refill_per_second": 10000}
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_env(monkeypatch):
+    """测试不读仓库根目录的 .env（那里可能放着真实密钥），也不沿用外面设置的密钥和节点地址。"""
+    import pm_data.config as config
+    real = config.load_dotenv
+
+    def guarded(path, **kw):
+        return False if Path(path).resolve().parent == ROOT else real(path, **kw)
+    if real is not None:
+        monkeypatch.setattr(config, "load_dotenv", guarded)
+    for key in ("ETHERSCAN_API_KEY", "POLYGON_RPC_URL"):
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     """默认配置，可写路径都指到临时目录；限速放开，重试不等待。"""
@@ -63,6 +77,7 @@ def run_pipeline(e, wallet: str, mode: str = "resume"):
     from pm_data.build.ledger import build_ledger
     from pm_data.build.trades import build_fact_trades
     out = e.data.fetch_wallet(wallet, "all", mode, end=NOW, parallel=1)
+    e.ex.clock = lambda: NOW + 600                                    # 数据总是只取到 10 分钟以前
     cids = [r[0] for r in e.storage.rows(
         "SELECT DISTINCT condition_id FROM api_activity WHERE wallet = ? AND condition_id IS NOT NULL", [wallet])]
     e.gamma.markets_by_conditions(cids)

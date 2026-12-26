@@ -128,6 +128,24 @@ def test_error_resumes_from_the_failed_page_not_from_the_start(cfg):
     assert hits["n"] - before == 1
 
 
+def test_starting_over_voids_the_older_checkpoint_before_the_first_page_arrives(cfg):
+    """同一个任务改成从头翻，第一页还没存好就中断：更早那次翻页的断点不能再用。修复前断点要等新的第一页存好才更新，下一次
+    续传拿到的是更早的游标，与重新取的第一页接在一起会漏行。"""
+    handler, hits = paged(list(range(7)), fail_on={2, 3, 4})
+    log = MemoryFetchLog()
+    c = client(cfg, handler, log)
+    task = {"checkpoint": {"_snapshot": "s1"}}
+    with pytest.raises(HttpError):
+        list(c.paginate(EP, {"user": "u"}, resume=True, **task))                  # 第二页失败：断点停在游标 3
+    assert (log.rows[-1]["status"], log.rows[-1]["cursor"]) == ("error", "3")
+    it = c.paginate(EP, {"user": "u"}, **task)                                    # 从头翻
+    assert next(it).items == [0, 1, 2]
+    it.close()                                                                    # 第一页还没存好，进程就结束了
+    n = len(hits["cursors"])
+    seen = [x for p in c.paginate(EP, {"user": "u"}, resume=True, **task) for x in p.items]
+    assert hits["cursors"][n:] == [None, "3", "6"] and seen == list(range(7))
+
+
 def test_pagination_detects_gap_and_stuck_cursor(cfg):
     def gap(request):
         return httpx.Response(200, json={"data": [1], "pagination": {"has_more": True, "next_cursor": None}})
@@ -157,3 +175,25 @@ def test_disk_space_floor(tmp_path):
     assert ensure_free_space(tmp_path, 0) > 0
     with pytest.raises(DiskSpaceError, match="磁盘剩余"):
         ensure_free_space(tmp_path, 10 ** 9)
+
+
+def test_stateless_request_neither_sends_nor_keeps_cookies(cfg):
+    """取网页用单独的、无状态的客户端：对方设置的 Cookie 不留下，之后的请求不会带着它。"""
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.host, request.headers.get("cookie")))
+        if request.url.path.startswith("/profile/"):
+            return httpx.Response(200, text="<html></html>", headers={"set-cookie": "sid=abc123; Path=/"})
+        return httpx.Response(200, json={"data": {}}, headers={"set-cookie": "api=1; Path=/"})
+    c = client(cfg, handler)
+    page = "https://page.example.invalid/profile/x"
+    res = c.request("GET", page, raw=True, archive=False, stateless=True, headers={"User-Agent": "Mozilla/5.0"})
+    assert res.payload == "<html></html>" and len(c.client.cookies) == 0
+    c.request("GET", page, raw=True, archive=False, stateless=True)                # 再取一次页面也不带
+    c.request("GET", "https://page.example.invalid/api", archive=False)           # 同一个域名的普通请求也不带
+    assert [ck for _, ck in seen] == [None, None, None]
+    # 没有 stateless 的请求照旧共用一个客户端（行为不变）
+    c.request("GET", "https://page.example.invalid/api", archive=False)
+    assert seen[-1][1] == "api=1"
+    c.close()

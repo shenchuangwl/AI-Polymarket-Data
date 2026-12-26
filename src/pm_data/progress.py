@@ -2,7 +2,7 @@
 
 A process-wide stack of levels, outermost first, e.g.::
 
-    phase 3 1/2 fetch-wallet › wallet 4/13 0x751a2b86 › /v2/activity 880 pages 440,000 rows · 9m12s · 1.6 pages/s
+    phase 3 1/2 fetch-wallet › wallet 4/13 0x1234abcd › /v2/activity 880 pages 440,000 rows · 9m12s · 1.6 pages/s
 
 Each level has a label, an optional total and a position; the innermost level also counts API pages and rows.
 Levels with a total show an ETA from the average time per finished unit.

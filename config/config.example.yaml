@@ -8,6 +8,10 @@ storage:
 
 chain:
   sample: 60                      # verify-chain 默认抽样笔数
+  # 链上重建（chain-recover）按钱包地址扫描日志的起点。知道钱包大致的创建时间时写一个更早一点的区块，
+  # 省掉从创世块扫起的请求（命令行的 --from-block 优先）。
+  # logs_scan:
+  #   start_block: 95000000
 
 reconcile:
   total_error_pct: 1.0
@@ -15,7 +19,13 @@ reconcile:
   share_le_5_min: 0.999
 
 screen:
-  max_fills_full: 500000          # 超过这个笔数的钱包不拉全量，标 needs_review
+  max_fills_full: 500000          # 超过这个笔数的钱包不拉全量；短周期预设下按最近 30 天评估（近期口径）
+  # from_markets_top_wallets: 0   # --from-markets 按成交额取前多少个钱包作候选（默认 300；0 表示不限）
+  # target_selected: 0            # 入选满多少个就不再往下拉全量（默认 10；0 表示不限）
+  # full_history_max_wallets: 0   # 最多对多少个钱包拉全量（默认 25；0 表示不限）
+  # large_wallet_max: 40          # 超大钱包最多评估多少个（默认 0，不限）。等不了全部算完时设一个，之后用 --resume 补
+  # recent_max_fills: 200000      # 窗口内成交超过它的不评估（默认 1500000）。实测约每千笔 1.7 秒
+  # recent_shrink_days: [25, 20]  # 写上才会在超过上限时缩短窗口；缩短了的在报告里单独成表（默认不缩短）
 
 schedule:
   alert_command: ""               # 任务失败时调用；参数：任务名、退出码、日志路径

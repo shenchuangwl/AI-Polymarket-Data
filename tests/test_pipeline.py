@@ -38,6 +38,52 @@ def story(ex: FakeExchange) -> dict:
     return {"m1": m1, "m2": m2, "m3": m3}
 
 
+@pytest.mark.parametrize("prices, left", [(("0.5", "0.5"), 0), (("1", "0"), 100)], ids=["voided", "partial"])
+def test_a_redemption_without_token_is_booked_by_the_settlement_price(cfg, ex, prices, left):
+    """赎回行没有代币编号、outcome_index 是 999，现金正好是持仓的一半：按 50/50 作废的市场是全部赎回；结算价是 1 和 0 的只赎回了一半，不能把份额清掉。"""
+    c = ex.market(1, "btc-updown-15m-1780000200", prices=prices)
+    ex.deposit(T0, 200)
+    ex.trade(T0 + 10, c, 0, "BUY", 100, "0.6")
+    ex.redeem(T0 + 900, c, 0, 50, 50, with_token=False)
+    ex.activity[-1]["outcome_index"] = 999
+    real = ex._official_rows                    # 假接口的官方数字按 outcome_index 找代币，这里换回来
+    ex._official_rows = lambda: [{**r, "outcome_index": 0} if r["type"] == "REDEEM" else r for r in real()]
+    e = make_env(cfg, ex)
+    s = run_pipeline(e, ex.wallet)[2]
+    assert e.storage.one("SELECT SUM(share_delta) FROM ledger_full") == left
+    assert s["self_check_passed"] is (left == 0) and s["unknown_events"] == (1 if left else 0)
+
+
+def test_a_market_gamma_does_not_know_keeps_the_name_the_feeds_give(cfg, ex):
+    """真实的例子：黄金和白银的 15 分钟市场，Gamma 查不到，成交接口自己带着名字。筛选按那个名字算进了盈利，导出的逐市场表里
+    名字却是空的：按名字挑出来相加，与筛选的数对不上。"""
+    known, lost, untraded = (ex.market(n, f"{c}-updown-15m-1780000200") for n, c in ((1, "btc"), (2, "xag"), (3, "xau")))
+    ex.deposit(T0, 200)
+    for c in (known, lost):
+        ex.trade(T0 + 10, c, 0, "BUY", 10, "0.4")
+        ex.trade(T0 + 20, c, 0, "SELL", 5, "0.6")
+    ex.split(T0 + 30, untraded, 8)                                          # 只拆分、赎回过，没有成交：名字只有活动接口里有
+    ex.redeem(T0 + 900, untraded, 0, 8, 8)
+    real, held = ex._markets, ex.official_positions
+
+    def without_it(q):
+        keep, ex.markets = ex.markets, {known: ex.markets[known]}
+        try:
+            return real(q)
+        finally:
+            ex.markets = keep
+    ex._markets = without_it
+    ex.official_positions = lambda: [p for p in held() if p["condition_id"] == known]
+    e = make_env(cfg, ex)
+    run_pipeline(e, ex.wallet)
+    assert e.storage.one("SELECT COUNT(*) FROM dim_markets") == 1
+    for table in ("pnl_decomposition", "closings"):
+        assert set(e.storage.rows(f"SELECT condition_id, slug FROM {table}")) == {
+            (known, "btc-updown-15m-1780000200"), (lost, "xag-updown-15m-1780000200"), (untraded, "xau-updown-15m-1780000200")}
+    assert e.storage.rows("SELECT event_slug, outcome FROM pnl_decomposition WHERE condition_id = ?", [lost]) == [
+        ("xag-updown-15m-1780000200", "Up")]
+
+
 def test_offline_end_to_end_matches_official_and_chain(cfg, ex):
     ms = story(ex)
     e = make_env(cfg, ex)
@@ -144,18 +190,19 @@ def test_missing_buy_shows_up_in_share_check(cfg, ex):
 
 def test_window_only_run_compares_inside_the_window(cfg, ex):
     story(ex)
+    end = NOW - 600                                          # 与真实的拉取一样，留出最近 10 分钟
     e = make_env(cfg, ex)
     from pm_data.build.ledger import build_ledger
     from pm_data.build.trades import build_fact_trades
-    e.data.fetch_wallet(ex.wallet, T0 + 45, end=NOW, parallel=1)
+    e.data.fetch_wallet(ex.wallet, T0 + 45, end=end, parallel=1)
     e.gamma.markets_by_conditions(list(ex.markets))
     pairing = build_fact_trades(e.storage, e.cfg, ex.wallet, "t1")
     s = build_ledger(e.storage, e.cfg, ex.wallet, "t1", window_only=True)
     assert s["fills"] == 4 and s["window_only"]
-    rep = dq.integrity(e.storage, e.cfg, ex.wallet, (T0 + 45, NOW), pairing)
+    rep = dq.integrity(e.storage, e.cfg, ex.wallet, (T0 + 45, end), pairing)
     assert rep["status"] in ("window", "incomplete") and rep["counts"]["result"] == "window"
     v = ChainVerifier(e.cfg, e.storage, e.chain, ex.wallet, "t1")
-    cash = v.cash_check(window=(T0 + 45, NOW))
+    cash = v.cash_check(window=(T0 + 45, end))
     assert cash["status"] == "passed" and cash["first_diff"] == cash["last_diff"] != "0.000000"   # 首尾差额相同
     e.storage.close()
 

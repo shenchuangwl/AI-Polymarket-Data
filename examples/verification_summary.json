@@ -1,12 +1,12 @@
 {
   "wallet": "0x788f2cceaa0ff7d7039f1810a1659fe9efe4801b",
   "passed": true,
-  "started_at_utc": "2026-12-24T08:03:17+00:00",
-  "finished_at_utc": "2026-12-24T08:07:08+00:00",
-  "pm_data_version": "1.0.0",
+  "started_at_utc": "2026-12-26T12:12:40+00:00",
+  "finished_at_utc": "2026-12-26T12:30:23+00:00",
+  "pm_data_version": "1.1.0",
   "python": "3.12.3",
   "platform": "Linux",
-  "command": "pm-data run 0x788f2cceaa0ff7d7039f1810a1659fe9efe4801b --seed 20261224 --format csv,json,jsonl,parquet",
+  "command": "pm-data run 0x788f2cceaa0ff7d7039f1810a1659fe9efe4801b --seed 20261224 --format csv,json,jsonl,parquet --chain --chain-source both --chain-from-block 95000000 --page-fetch",
   "exit_code": 0,
   "numbers": {
     "fills": 2158,
@@ -29,6 +29,49 @@
       "positions": 1734,
       "prices": 397,
       "pnl_summary": 1686
+    },
+    "chain_recovery": {
+      "source": "both",
+      "from_block": 95000000,
+      "to_block": 99721055,
+      "status": "passed",
+      "transactions": 3471,
+      "by_type": {
+        "BUY": 2152,
+        "DEPOSIT": 13,
+        "NOOP": 3,
+        "REDEEM": 1289,
+        "REWARD": 1,
+        "SELL": 6,
+        "WITHDRAWAL": 7
+      },
+      "rows": 3516,
+      "pnl": {
+        "realized": "907.613828",
+        "settled_unredeemed": "-907.069280",
+        "unrealized": "0.000000",
+        "total": "0.544548",
+        "holdings_value": "0.044685",
+        "holdings_cost": "907.113965",
+        "price_missing": 0,
+        "price_missing_cost": "0.000000",
+        "negative_positions": 0
+      },
+      "fingerprints": {
+        "raw_chain_events.jsonl": "6d8a14ac20d4d4f95f9f8fb548e9d1b538577de17a81b9153769c2e036aaea44",
+        "polymarket_trades_full.csv": "d00b028404ed1e0c5b7c08ffb50c6de7086ce69caa27303a15aac8f1e0286121"
+      },
+      "positions_onchain": {
+        "rows": 397,
+        "value": "0.044685",
+        "mismatched": 0,
+        "by_status": {
+          "已结算失败": 391,
+          "已结算获胜未赎回": 6
+        }
+      },
+      "reconciliation_verdict": "通过",
+      "page_embedded": "ok"
     }
   },
   "checks": [
@@ -126,7 +169,43 @@
       "step": "6 字段",
       "check": "运行清单",
       "passed": true,
-      "detail": "20261224T080319Z-788f2cce.json"
+      "detail": "20261226T121243Z-788f2cce.json"
+    },
+    {
+      "step": "8 链上重建",
+      "check": "链上重建四步通过",
+      "passed": true,
+      "detail": "来源 both，区块 95000000 至 99721055，交易 3471 笔，成交表 3516 行；全部通过"
+    },
+    {
+      "step": "8 链上重建",
+      "check": "接口交易全部在链上",
+      "passed": true,
+      "detail": "接口有、链上没有 0 笔"
+    },
+    {
+      "step": "8 链上重建",
+      "check": "逐交易现金和份额全部相等",
+      "passed": true,
+      "detail": "两边都有 3468 笔，不相等 0 笔；链上有而接口漏掉 0 笔，不动资金和份额的 3 笔"
+    },
+    {
+      "step": "8 链上重建",
+      "check": "链上余额恒等式成立",
+      "passed": true,
+      "detail": "通过：区块 99,721,055 上现金净额合计 0.000000 = pUSD + USDC.e 余额 0.000000；2,975 个代币的份额净额都等于 balanceOfBatch（其中 397 个还有余额）"
+    },
+    {
+      "step": "8 链上重建",
+      "check": "指纹已写出",
+      "passed": true,
+      "detail": "raw_chain_events.jsonl 6d8a14ac20d4d4f9…；polymarket_trades_full.csv d00b028404ed1e0c…"
+    },
+    {
+      "step": "8 链上重建",
+      "check": "真实盈亏核对",
+      "passed": true,
+      "detail": "通过"
     },
     {
       "step": "7 流程",

@@ -8,6 +8,9 @@
 3. 续传：断点记录“最后一个完整的时间戳”，续传时以它为新的时间边界重新查询，不用旧游标
    （旧游标续传时，上一页留着没入库的那组行会丢）。
 
+成交很多的钱包，有些页会连续超时（503），一直重试同一页也不行。这时同样从已入库的边界重新查询，每换一次至少前进一页；
+新查询的第一页用满重试次数仍然失败才报错。
+
 `start` 和 `end` 都是闭区间：两次运行的窗口共用端点时，边界那一秒的行会被取两次，
 靠（行键、出现序号）去重，只算一次。
 """
@@ -19,10 +22,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from pm_data.http import ApiClient, Endpoint, PaginationError
+from pm_data.http import ApiClient, Endpoint, HttpError, PaginationError
 from pm_data.log import get_logger, log_event
 
 log = get_logger("incremental")
+
+PAGE_RETRIES = 4                 # 这次查询已经有行入库之后，一页最多重试几次；再失败就从入库的边界重新查询
 
 _SINCE_RE = re.compile(r"^(\d+)([smhdw])$")
 _UNIT_S = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
@@ -45,7 +50,10 @@ def resolve_since(spec: str | int | None, now: int) -> int:
     m = _SINCE_RE.match(s)
     if m:
         return max(now - int(m.group(1)) * _UNIT_S[m.group(2)], 1)
-    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"看不懂的时间 {s!r}，要写 90d 这样的时长，或 2026-06-01 这样的日期") from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return max(int(dt.timestamp()), 1)
@@ -110,6 +118,7 @@ class FeedWalker:
 
     def __init__(self, client: ApiClient, storage, run_id: str, page_size: int | None = None,
                  on_page: Callable[[str, int], None] | None = None):
+        """on_page(数据流, 行数)：每取到一页调用一次；换成新的查询时，要重新取的那几行以负数减掉。"""
         self.client, self.storage, self.run_id = client, storage, run_id
         self.page_size = page_size
         self.on_page = on_page
@@ -144,8 +153,9 @@ class FeedWalker:
         result = FeedResult(spec.name, window=(since_ts, end_ts))
         if mode == "force":
             where = f" AND {spec.where}" if spec.where else ""
-            self.storage.execute(f"DELETE FROM {spec.table} WHERE wallet = ?{where}", [wallet])
+            # 先删进度、后删明细：反过来，中间被杀就成了“已经取完、却一行都没有”，再执行也不会补
             self.storage.execute("DELETE FROM feed_state WHERE wallet = ? AND feed = ?", [wallet, spec.name])
+            self.storage.execute(f"DELETE FROM {spec.table} WHERE wallet = ?{where}", [wallet])
         for _ in range(4):                      # 中断的窗口 -> 其余窗口，最多几轮
             state = self.storage.feed_state(wallet, spec.name)
             todo = self.plan(state, since_ts, end_ts, "resume")
@@ -165,47 +175,69 @@ class FeedWalker:
     def _walk(self, wallet: str, spec: FeedSpec, ws: int, we: int, boundary: int | None,
               result: FeedResult) -> None:
         asc = spec.direction == "ASC"
-        q_start, q_end = ws, we
-        if boundary is not None:
-            if asc:
-                q_start = int(boundary) + 1
-            else:
-                q_end = int(boundary) - 1
         state = self.storage.feed_state(wallet, spec.name) or {}
         cov_from, cov_to = state.get("covered_from"), state.get("covered_to")
         self.storage.save_feed_state(wallet, spec.name, status="running", window_start=ws, window_end=we,
                                      boundary=boundary, run_id=self.run_id)
-        if q_start <= q_end:
+        few = min(PAGE_RETRIES, self.client.max_retries)
+        while True:
+            q_start, q_end = ws, we
+            if boundary is not None:
+                if asc:
+                    q_start = int(boundary) + 1
+                else:
+                    q_end = int(boundary) - 1
+            if q_start > q_end:
+                break
+            before, pending = boundary, []
             params = {**spec.params, "start": max(int(q_start), 1), "end": int(q_end)}
             if asc:
                 params["sort_direction"] = "ASC"
-            pending: list[dict] = []
             last_edge: int | None = None
-            for page in self.client.paginate(spec.endpoint, params, page_size=self.page_size):
-                rows = [{**spec.normalize(it), **spec.fixed, "wallet": wallet} for it in page.items]
-                result.rows_returned += len(rows)
-                result.pages += 1
-                if self.on_page:
-                    self.on_page(spec.name, len(rows))
-                for r in rows:
-                    t = r["ts"]
-                    if t is None:
-                        raise PaginationError(f"{spec.endpoint.path}: 行缺少时间戳")
-                    if last_edge is not None and ((asc and t < last_edge) or (not asc and t > last_edge)):
-                        raise PaginationError(f"{spec.endpoint.path}: 返回的行没有按时间排序，无法整组入库")
-                    last_edge = t
-                rows = pending + rows
-                if page.next_cursor is None:
-                    complete, pending = rows, []
-                else:
-                    edge = rows[-1]["ts"] if rows else None
-                    complete = [r for r in rows if r["ts"] != edge]
-                    pending = [r for r in rows if r["ts"] == edge]
-                if complete:
-                    boundary = complete[-1]["ts"]
-                    self._store(wallet, spec, complete, boundary, result)
+            try:
+                # 这次查询已经有行入库的，后面的页失败时少重试几次：可以换一个新的查询
+                for page in self.client.paginate(spec.endpoint, params, page_size=self.page_size,
+                                                 retries=lambda: few if boundary != before else None):
+                    rows = [{**spec.normalize(it), **spec.fixed, "wallet": wallet} for it in page.items]
+                    result.rows_returned += len(rows)
+                    result.pages += 1
+                    if self.on_page:
+                        self.on_page(spec.name, len(rows))
+                    for r in rows:
+                        t = r["ts"]
+                        if t is None:
+                            raise PaginationError(f"{spec.endpoint.path}: 行缺少时间戳")
+                        if last_edge is not None and ((asc and t < last_edge) or (not asc and t > last_edge)):
+                            raise PaginationError(f"{spec.endpoint.path}: 返回的行没有按时间排序，无法整组入库")
+                        last_edge = t
+                    rows = pending + rows
+                    if page.next_cursor is None:
+                        complete, pending = rows, []
+                    else:
+                        edge = rows[-1]["ts"] if rows else None
+                        complete = [r for r in rows if r["ts"] != edge]
+                        pending = [r for r in rows if r["ts"] == edge]
+                    if complete:
+                        boundary = complete[-1]["ts"]
+                        self._store(wallet, spec, complete, boundary, result)
+            except HttpError as exc:
+                # 客户端会重试的失败（连不上、限流、服务端出错）才换新的查询；它的第一页会用满重试次数，总共能等的时间不比原来短
+                passing = exc.status_code is None or exc.status_code in self.client.retry_statuses
+                wait = exc.retry_after or 0
+                if boundary == before or not passing or wait > self.client.max_retry_after:
+                    raise
+                if wait:
+                    self.client.sleep(wait)
+                # 没有入库的那几行会重新取到，不重复计数
+                result.rows_returned -= len(pending)
+                if self.on_page and pending:
+                    self.on_page(spec.name, -len(pending))
+                log_event(log, "page failed, querying again from the stored boundary", wallet=wallet,
+                          feed=spec.name, status=exc.status_code, boundary=boundary)
+                continue
             if pending:   # 只有翻页被提前打断才会走到这里；正常结束时最后一页已全部入库
                 raise PaginationError(f"{spec.endpoint.path}: 翻页提前结束，仍有未入库的行")
+            break
         new_from = ws if cov_from is None else min(int(cov_from), ws)
         new_to = we if cov_to is None else max(int(cov_to), we)
         self.storage.save_feed_state(wallet, spec.name, status="complete", window_start=ws, window_end=we,

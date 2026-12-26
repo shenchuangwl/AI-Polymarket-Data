@@ -22,6 +22,28 @@ CREATE TABLE IF NOT EXISTS wallet_runs (
   window_start BIGINT, window_end BIGINT, started_at_utc TIMESTAMP, finished_at_utc TIMESTAMP,
   status VARCHAR, detail_json VARCHAR
 );
+CREATE TABLE IF NOT EXISTS build_state (
+  -- 每个钱包的构建做到哪一步。status：building 是正在重写成交表、账本和报告（中途被杀就停在这里）| checking 是 verify-chain
+  -- 得出了结论、还没写进完整性报告 | complete 是全部写完了。export、reconcile、chain-recover 只读 complete 的
+  wallet VARCHAR PRIMARY KEY, status VARCHAR, command VARCHAR, run_id VARCHAR, started_at_utc TIMESTAMP,
+  finished_at_utc TIMESTAMP,     -- 最近一次做完的构建。下面两项也是那时记下的
+  tables_mark VARCHAR,           -- 成交表、活动表、账本的行数和现金合计。与现在的不同，就是后来又被改过或删掉了
+  events_mark VARCHAR,           -- 已经入账的链上结论。与现在的 chain_extra_events 不同，就是有结论还没入账
+  cash_feeds_end BIGINT,         -- 最近一次现金余额核对的时候，数据流取到了哪个时刻
+  -- 现金余额核对还欠着什么：failed 是有归不了类的差额 | recovered 是补回过成交，之后没有再核对通过 | checking 是 verify-chain 改过账、
+  -- 还没有做完。有它就不算完整；之后有一次范围不比它小的核对得出了着落才清掉，节点查不到、账本又变了、只抽了样
+  -- 而没有看过那一处（cash_open_at），都不算
+  cash_open VARCHAR,
+  cash_open_from BIGINT,         -- 欠着的是从哪个时刻起的账（时间窗口的起点）；0 或者没有值是全部历史
+  cash_open_at VARCHAR,          -- 归不了类的差额在哪几段时间里：[[起, 止], …]；没有值是说不出在哪里
+  window_from BIGINT,            -- 这份账是按哪个时间窗口构建的（起点）；没有值是全部历史
+  feeds_end BIGINT               -- 构建的时候，数据流取到了哪个时刻
+);
+ALTER TABLE build_state ADD COLUMN IF NOT EXISTS cash_open VARCHAR;
+ALTER TABLE build_state ADD COLUMN IF NOT EXISTS cash_open_from BIGINT;
+ALTER TABLE build_state ADD COLUMN IF NOT EXISTS cash_open_at VARCHAR;
+ALTER TABLE build_state ADD COLUMN IF NOT EXISTS window_from BIGINT;
+ALTER TABLE build_state ADD COLUMN IF NOT EXISTS feeds_end BIGINT;
 
 -- ---------------------------------------------------------------- 接口原样行（只增不改）
 CREATE TABLE IF NOT EXISTS api_activity (
@@ -57,8 +79,11 @@ CREATE TABLE IF NOT EXISTS api_positions (
   redeemable BOOLEAN, mergeable BOOLEAN, negative_risk BOOLEAN, module VARCHAR,
   slug VARCHAR, event_slug VARCHAR, event_id VARCHAR, title VARCHAR, outcome VARCHAR, outcome_index INTEGER,
   opposite_token_id VARCHAR, end_date VARCHAR, first_entry_at BIGINT, last_event_at BIGINT,
-  snapshot_at_utc TIMESTAMP, ingest_run_id VARCHAR, raw_ref VARCHAR
+  snapshot_at_utc TIMESTAMP, ingest_run_id VARCHAR, raw_ref VARCHAR,
+  page_no INTEGER                -- 这一行在第几页（从 0 数）：续传之后靠它确认是从第一页开始、一页不缺的；再翻一遍补进来的行是空的
 );
+-- 早期版本建的库没有这一列
+ALTER TABLE api_positions ADD COLUMN IF NOT EXISTS page_no INTEGER;
 CREATE TABLE IF NOT EXISTS api_user_stats (
   wallet VARCHAR, fetched_at_utc TIMESTAMP, as_of_ts BIGINT, source_block BIGINT, stats_json VARCHAR,
   ingest_run_id VARCHAR
@@ -118,6 +143,10 @@ CREATE TABLE IF NOT EXISTS raw_rpc_receipts (
   effective_gas_price BIGINT, receipt_sha256 VARCHAR, receipt_json VARCHAR, rpc_host VARCHAR,
   fetched_at_utc TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS chain_address_facts (
+  -- 筛选核对“疑似同一人”时问过的共用地址：合约代码几个字节（0 是没有代码）、是不是 EIP-7702 委托、发出过几笔交易（合约为空）
+  address VARCHAR PRIMARY KEY, code_bytes INTEGER, delegated BOOLEAN, sent BIGINT, fetched_at_utc TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS chain_erc20_transfers (
   tx_hash VARCHAR, log_index INTEGER, block_number BIGINT, token VARCHAR, from_addr VARCHAR, to_addr VARCHAR,
   amount DECIMAL(38,6), PRIMARY KEY (tx_hash, log_index)
@@ -128,12 +157,17 @@ CREATE TABLE IF NOT EXISTS chain_erc1155_transfers (
   PRIMARY KEY (tx_hash, log_index, sub_index)
 );
 CREATE TABLE IF NOT EXISTS chain_extra_events (
-  -- 从链上补回或由现金余额核对发现的行：补回的成交、拆分/合并/赎回，以及接口没有列出的转账
+  -- 从链上补回或由现金余额核对发现的行：补回的成交、拆分/合并/赎回，以及接口没有列出的转账。FEE_FIX 是按回执定的卖出
+  -- 手续费（fee_usdc），log_index 对应 fact_trades.fill_seq，build 套用到那一笔成交上，自己不入账。
+  -- kind 以 API_ 开头的不是事件，是用回执对接口行作的判断，build 按它剔除、不入账：API_DUPLICATE、API_NOT_ONCHAIN 每行是要剔除
+  -- 的一个时刻（ts）；API_TIME_CHECK 每笔交易一行，category 是结论，ts 是最终的区块时间，没有可靠的回执时为空
   wallet VARCHAR, kind VARCHAR, tx_hash VARCHAR, block_number BIGINT, ts BIGINT, log_index INTEGER,
   token_id VARCHAR, condition_id VARCHAR, side VARCHAR, role VARCHAR, maker VARCHAR, taker VARCHAR,
   token_amount DECIMAL(38,6), usdc_amount DECIMAL(38,6), price DECIMAL(38,18), fee_usdc DECIMAL(38,6),
-  counterparty VARCHAR, category VARCHAR, note VARCHAR, found_by VARCHAR, created_at_utc TIMESTAMP
+  counterparty VARCHAR, category VARCHAR, note VARCHAR, found_by VARCHAR, created_at_utc TIMESTAMP,
+  api_rows VARCHAR               -- 附加在接口已有的交易上的行（差额调整、另付的佣金）：算它的时候接口那几行的指纹，行变了就不再入账
 );
+ALTER TABLE chain_extra_events ADD COLUMN IF NOT EXISTS api_rows VARCHAR;
 CREATE TABLE IF NOT EXISTS chain_tx_checks (
   -- 逐笔与链上回执核对的结果。单独存一张表：重新生成 fact_trades 时再套用，核对过的行不会变回 api_only
   query_wallet VARCHAR, tx_hash VARCHAR, status VARCHAR, detail VARCHAR, block_number BIGINT, block_ts BIGINT,
@@ -148,6 +182,35 @@ CREATE TABLE IF NOT EXISTS api_gaps (
 CREATE TABLE IF NOT EXISTS cash_check_points (
   wallet VARCHAR, run_id VARCHAR, ts BIGINT, block_number BIGINT, ledger_cash DECIMAL(38,6),
   chain_balance DECIMAL(38,6), diff DECIMAL(38,6), note VARCHAR
+);
+
+-- ---------------------------------------------------------------- 链上重建（chain-recover）
+CREATE TABLE IF NOT EXISTS chain_scan_state (
+  -- 断点：某个钱包、某个来源（rpc-logs / etherscan）、某一路（日志扫描的主题位置，或账户接口的接口名）
+  -- 已经连续取到哪个区块。start_block 是这一段连续范围的起点。
+  wallet VARCHAR, source VARCHAR, stream VARCHAR, topic_pos INTEGER, start_block BIGINT, scanned_to_block BIGINT,
+  updated_at_utc TIMESTAMP, PRIMARY KEY (wallet, source, stream)
+);
+CREATE TABLE IF NOT EXISTS chain_scan_segments (
+  -- 日志扫描：哪一段区块是哪个节点扫的（同一个节点首尾相接的段合成一行）。交叉核对按它选“另一个节点”，
+  -- 不拿扫过这一段的节点核对它自己
+  wallet VARCHAR, topic_pos INTEGER, from_block BIGINT, to_block BIGINT, host VARCHAR, updated_at_utc TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS chain_logs (
+  -- 按“钱包地址出现在日志的索引主题里”扫描到的原始日志：不限定合约，不限定事件
+  wallet VARCHAR, block_number BIGINT, log_index INTEGER, tx_hash VARCHAR, tx_index INTEGER, address VARCHAR,
+  topic0 VARCHAR, topics_json VARCHAR, data VARCHAR, block_ts BIGINT, removed BOOLEAN, source_host VARCHAR,
+  fetched_at_utc TIMESTAMP, PRIMARY KEY (wallet, tx_hash, log_index)
+);
+CREATE TABLE IF NOT EXISTS chain_account_rows (
+  -- 区块浏览器账户接口的原样行（txlist、txlistinternal、tokentx、token1155tx）
+  wallet VARCHAR, source_action VARCHAR, block_number BIGINT, tx_hash VARCHAR, ts BIGINT, row_json VARCHAR,
+  fetched_at_utc TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS chain_block_times (
+  -- 区块时间：日志没带区块时间时取区块头得到的，或区块浏览器账户接口自带的 timeStamp。存下来以后不用再取
+  block_number BIGINT PRIMARY KEY, ts BIGINT, fetched_at_utc TIMESTAMP
 );
 
 -- ---------------------------------------------------------------- 阶段 C：账本与盈亏

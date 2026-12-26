@@ -129,3 +129,46 @@ def test_unpaired_rows_are_reported_as_incomplete(cfg, ex):
     rep = dq.integrity(e.storage, e.cfg, ex.wallet, None, pairing)
     assert rep["status"] == "incomplete" and not rep["complete"] and "配不上" in "".join(rep["problems"])
     e.storage.close()
+
+
+
+@pytest.mark.parametrize("when,fee_type,size,price,fee", [
+    # 真实成交：fee 是链上回执里的现金净额与 份额 × 价格 之差
+    ("2026-01-07T00:11:13Z", "crypto_15_min", "49.81", "0.98", "0.0047"),              # 份额 × 费率项，截到 4 位
+    ("2026-01-08T02:27:13Z", "crypto_15_min", "3199.97", "0.99", "0.0776"),            # 还要乘 p，截到 4 位
+    ("2026-03-05T02:49:37Z", "crypto_fees", "765.94", "0.01", "0.0001"),               # 0.000188…：不是四舍五入
+    ("2026-03-07T01:02:29Z", "crypto_fees", "129.99", "0.09", "0.01961"),              # 截到 5 位
+    ("2026-03-30T08:18:54Z", "crypto_fees_v2", "462.44", "0.97", "0.93983"),
+    ("2026-04-04T07:10:13Z", "crypto_fees_v2", "189.26", "0.32", "2.96517"),           # 不再乘 p
+    ("2026-04-06T02:35:43Z", "crypto_fees", "1600", "0.999", "0.00039")])
+def test_fees_on_the_old_contract_are_cut_off_not_rounded(rules, when, fee_type, size, price, fee):
+    """旧合约按费率表收的手续费向下截断：2026-03-06 11:16（UTC）之前截到 4 位小数，之后 5 位。按 6 位四舍五入的话，每笔差
+    百万分之几到不足万分之一，与链上逐笔对照时全部“不相等”。"""
+    r = compute_fill("SELL", "taker", T(when), D(size), D(size) * D(price), D(price), D(size),
+                     {**CRYPTO, "fee_type": fee_type}, rules)
+    assert r["fee_basis"] == "schedule" and r["fee_usdc"] == D(fee)
+    assert r["usdc_amount"] == D(size) * D(price) - D(fee)
+
+
+def test_the_number_of_decimals_changes_on_the_sixth_of_march(rules):
+    """同一笔成交放在切换时刻的前后：最后一笔截到 4 位的在 11:14:51，第一笔截到 5 位的在 11:17:21，中间没有成交。"""
+    fee = {when: compute_fill("SELL", "taker", T(f"2026-03-06T{when}Z"), D(100), D(41), D("0.41"), D(100), CRYPTO,
+                              rules)["fee_usdc"] for when in ("11:14:51", "11:17:21")}
+    assert fee == {"11:14:51": D("0.5997"), "11:17:21": D("0.59978")}                    # 没有截断的数是 0.5997850025
+
+
+@pytest.mark.parametrize("side,size,price,usdc", [
+    # 真实成交：usdc 是接口的 usdc_size，也是链上的现金；份额 × 价格 各差 0.000001 到 0.000002
+    ("BUY", "52611", "0.9899712798", "52083.379000"),
+    ("SELL", "30762.52", "0.020530555", "631.571610"),
+    ("BUY", "21238.79", "0.0198499237", "421.588360")])
+def test_cash_on_the_old_contract_is_not_spoiled_by_the_ten_digit_price(rules, side, size, price, usdc):
+    """接口的价格只有 10 位小数，份额大的成交按 份额 × 价格 算出来的现金会差百万分之几。与 usdc_size 的差小到只可能是这个原因时
+    用 usdc_size；差得更多，说明 usdc_size 里算进了手续费，仍然用 份额 × 价格。"""
+    size, price, usdc, ts = D(size), D(price), D(usdc), T("2026-02-20T00:00:00Z")
+    r = compute_fill(side, "maker", ts, size, usdc, price, size, CRYPTO, rules)
+    assert r["usdc_amount"] == usdc and r["fee_usdc"] == 0 and r["fee_basis"] == "none"
+    more = compute_fill(side, "maker", ts, size, usdc + D("0.00001"), price, size, CRYPTO, rules)
+    assert more["usdc_amount"] == (size * price).quantize(D("0.000001")) != usdc
+    none = compute_fill(side, "maker", ts, size, None, price, size, CRYPTO, rules)
+    assert none["usdc_amount"] == more["usdc_amount"]

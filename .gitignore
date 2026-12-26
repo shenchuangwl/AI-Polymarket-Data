@@ -2,6 +2,13 @@
 .env
 .env.*
 !.env.example
+# 编辑器的交换文件和备份文件（开着 .env 时会留下带密钥的副本）
+.*.sw[a-p]
+*~
+\#*\#
+# 只属于自己这台机器的覆盖配置
+/config/local.yaml
+/config/*.local.yaml
 /data/
 /out/
 /dist/

@@ -55,8 +55,8 @@ def write_integrity(storage: Storage, wallet: str, rep: dict[str, Any], manifest
 
 
 def write_qc(storage: Storage, wallet: str, summary: dict[str, Any], window_only: bool = False,
-             incomplete: list[str] | None = None) -> Path:
-    """stage_c_qc_report.md：账本的自检结果和盈亏分解。window_only 或数据不完整时不给出盈亏。"""
+             incomplete: list[str] | None = None, advice: str = "") -> Path:
+    """stage_c_qc_report.md：账本的自检结果和盈亏分解。window_only 或数据不完整时不给出盈亏；advice 是不完整时接着做什么。"""
     d = reports_dir(storage, wallet)
     checks = summary.get("self_checks") or {}
     names = {"identity": "现金流恒等式（总盈亏 = 非外部现金流合计 + 剩余持仓估值）", "no_negative_positions": "持仓不为负",
@@ -73,8 +73,7 @@ def write_qc(storage: Storage, wallet: str, summary: dict[str, Any], window_only
               f"手续费来源未知的成交 {summary.get('fee_unknown_fills')} 笔"]
     summary = {**summary, "data_incomplete": incomplete is not None, "incomplete_reasons": incomplete or []}
     if incomplete is not None:
-        lines += ["", "**数据不完整**：" + "；".join(incomplete or ["见完整性报告"]) + "。不给出盈亏；"
-                  "先执行 verify-chain 找出并补回缺的部分。", ""]
+        lines += ["", "**数据不完整**：" + "；".join(incomplete or ["见完整性报告"]) + "。不给出盈亏。" + advice, ""]
     elif window_only:
         lines += ["", "**仅时间窗口**：窗口之前取得的份额不在账本里，所以不给出全历史盈亏，下面的数字只说明窗口内的现金流。", ""]
     else:

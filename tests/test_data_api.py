@@ -5,7 +5,7 @@ import pytest
 
 from pm_data.http import HttpError
 from tests.conftest import make_env
-from tests.fixtures.fakeapi import NOW, T0, FakeExchange
+from tests.fixtures.fakeapi import NOW, T0, FakeExchange, page_at
 
 
 def build(ex: FakeExchange) -> str:
@@ -66,8 +66,10 @@ def test_deposits_withdrawals_and_tips_are_requested_explicitly(cfg, ex):
     e.storage.close()
 
 
-def test_positions_all_pages_and_resume_from_failed_page(cfg):
-    """持仓没有时间戳：出错后从失败那一页的游标继续（修正 3），取完再整体替换。"""
+@pytest.mark.parametrize("status, again", [("CLOSED", ["2:2"]), ("OPEN", [None, "2:2"])])
+def test_positions_all_pages_and_resume_from_failed_page(cfg, status, again):
+    """持仓没有时间戳，取完再整体替换。出错后，已平的从失败那一页的游标继续（修正 3），只重取那一页；没平的按市值排，顺序随
+    价格变，从第一页重新取。"""
     ex = FakeExchange()
     c1 = ex.market(1, "btc-updown-15m-1780000200")
     c2 = ex.market(2, "eth-updown-15m-1780000200")
@@ -78,17 +80,17 @@ def test_positions_all_pages_and_resume_from_failed_page(cfg):
         ex.redeem(T0 + 900 + i, c, 0, 5, 5)                       # 一侧平掉（CLOSED），另一侧留着（OPEN）
     e = make_env(cfg, ex)
     e.data.positions_page_size = 2
-    ex.fail_plan["/v2/positions"] = [2, 3, 4]                      # OPEN 的第二页失败
+    ex.fail_plan["/v2/positions"] = [2, 3, 4]                      # 第二页失败
     with pytest.raises(HttpError):
-        e.data.positions(ex.wallet, "OPEN", snapshot="snap1")
-    assert e.storage.count("api_positions", "status_query = 'OPEN'") == 0        # 没取完：不替换
+        e.data.positions(ex.wallet, status, snapshot="snap1")
+    assert e.storage.count("api_positions", f"status_query = '{status}'") == 0   # 没取完：不替换
     n_before = len([1 for p, q in ex.calls if p == "/v2/positions"])
-    rows = e.data.positions(ex.wallet, "OPEN", snapshot="snap1")
-    assert len(rows) == 3 and e.storage.count("api_positions", "status_query = 'OPEN'") == 3
-    resumed = [q for p, q in ex.calls if p == "/v2/positions"][n_before:]
-    assert resumed[0].get("cursor") == "2:2" and len(resumed) == 1               # 只重取失败的那一页
+    rows = e.data.positions(ex.wallet, status, snapshot="snap1")
+    assert len(rows) == 3 and e.storage.count("api_positions", f"status_query = '{status}'") == 3
+    assert [page_at(q) for p, q in ex.calls if p == "/v2/positions"][n_before:] == again
     assert e.storage.count("api_positions", "status_query LIKE '_staging%'") == 0
-    assert len(e.data.positions(ex.wallet, "CLOSED", snapshot="snap1")) == 3
+    other = "OPEN" if status == "CLOSED" else "CLOSED"
+    assert len(e.data.positions(ex.wallet, other, snapshot="snap1")) == 3
     e.storage.close()
 
 
@@ -109,7 +111,7 @@ def test_positions_have_their_own_page_size(cfg):
     ex = _many_open_positions(3)
     e = make_env(cfg.with_overrides({"apis.data.page_size": 7, "apis.data.positions_page_size": 2}), ex)
     assert len(e.data.positions(ex.wallet, "OPEN", snapshot="s1")) == 3
-    assert [q["limit"] for p, q in ex.calls if p == "/v2/positions" and "cursor" not in q] == ["2"]
+    assert [q["limit"] for p, q in ex.calls if p == "/v2/positions" and "cursor" not in q] == ["2"] * 2      # 翻了两遍
     e.storage.close()
 
 
@@ -123,7 +125,7 @@ def test_positions_page_too_heavy_restarts_with_smaller_pages(cfg):
     assert e.storage.count("api_positions", "status_query = 'OPEN'") == 7
     assert e.storage.count("api_positions", "status_query LIKE '_staging%'") == 0
     first_pages = [q["limit"] for p, q in ex.calls if p == "/v2/positions" and "cursor" not in q]
-    assert first_pages == ["4", "2"]                # 先按 4 行翻，第二页超时后改成 2 行从头翻
+    assert first_pages == ["4", "2", "2"]           # 先按 4 行翻，第二页超时后改成 2 行从头翻，翻完再翻一遍补漏
     e.storage.close()
 
     ex2 = _many_open_positions(7)                   # 不入库的调用（筛选的快速筛）走同一套逻辑
@@ -134,7 +136,7 @@ def test_positions_page_too_heavy_restarts_with_smaller_pages(cfg):
 
 
 def test_positions_page_still_failing_at_minimum_size_raises(cfg):
-    """已经降到下限还是 503：照常报错，不能当成取完；出错的页留在请求记录里，下次从它续传。"""
+    """已经降到下限还是 503：照常报错，不能当成取完。"""
     ex = _many_open_positions(7)
     ex.positions_heavy = (4, 0)                    # 偏移 4 之后任何页都超时
     e = make_env(cfg.with_overrides({"apis.data.positions_page_size": 4, "apis.data.positions_min_page_size": 2}), ex)

@@ -19,7 +19,11 @@ def test_condition_ids_are_repeated_batched_and_both_closed_states_are_queried(c
     calls = [q for p, q in ex.calls if p == "/markets"]
     assert all(q["limit"] == "3" for q in calls)                                             # 写明 limit
     assert all(isinstance(q["condition_ids"], list) or len(q["condition_ids"]) == 66 for q in calls)
-    assert sum(1 for q in calls if q.get("closed") == "true") == sum(1 for q in calls if "closed" not in q)
+    asked = [q["condition_ids"] if isinstance(q["condition_ids"], list) else [q["condition_ids"]] for q in calls]
+    assert {c for q, cs in zip(calls, asked) if q.get("closed") == "true" for c in cs} == set(ids)
+    # 不带 closed 的那一次只问没在已结束的里面找到的
+    assert {c for q, cs in zip(calls, asked) if "closed" not in q for c in cs} == {
+        c for c in ids if c not in ex.markets or not ex.markets[c]["closed"]}
     assert e.storage.count("dim_markets") == 7 and e.storage.count("dim_tokens") == 14
     before = len(ex.calls)
     again = e.gamma.markets_by_conditions(ids)
@@ -88,7 +92,7 @@ def test_small_totals_use_the_absolute_rule_and_official_errors_are_set_aside(cf
     assert not rep["passed"] and rep["verdict"] == "未达标" and rep["by_reason"]["unexplained"] == 1
     assert rep["all"]["share_le_1"] == 0.5 and rep["all"]["diff_total"] == D(36)
 
-    def explain(key, conditions, neg):
+    def explain(key, conditions, neg, diff):
         return {"verdict": "official_error", "detail": "我方与链上一致"}
     rep = reconcile_wallet(e.storage, e.cfg, ex.wallet, explain)
     assert rep["passed"] and rep["verdict"] == "官方记录有误" and rep["official_errors"] == 1

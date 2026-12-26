@@ -11,7 +11,8 @@ from datetime import timezone
 from decimal import Decimal
 from typing import Any, Callable
 
-from pm_data.build.trades import proxy_wallets
+from pm_data.build.trades import (API_VERDICTS, DUPLICATE, api_rows_of, api_verdicts, beside_api_rows, dropped_rows,
+                                  name_events, proxy_wallets, rows_mark)
 from pm_data.clean import D0, D1, day, dec, q6, ts_utc
 from pm_data.config import Config
 from pm_data.log import get_logger, log_event
@@ -24,6 +25,10 @@ DERIVED = ("ledger_full", "positions_event_driven", "positions_event_driven_cost
            "closings", "pnl_decomposition", "holding_period_breakdown", "wallet_pnl_timeseries_daily",
            "anomalies_full", "wallet_summary")
 MarkFn = Callable[[str], "tuple[Decimal | None, str]"]
+WINDOW_ANOMALY = "position_opened_before_window"
+WINDOW_ANOMALY_NOTE = "只拉取了时间窗口：这些份额是窗口之前买入（或拆分、转入）的，窗口模式下是预期现象，不是数据缺口"
+# chain_extra_events 里“对接口行的判断”不是事件：读补回的事件时一律跳过
+VERDICTS = ", ".join(f"'{k}'" for k in API_VERDICTS)
 
 
 class MarketMeta:
@@ -42,12 +47,14 @@ class MarketMeta:
         self.token_info: dict[str, dict] = {}
         self.pos_price: dict[str, Decimal] = {}
         self.pos_as_of: dict[str, Any] = {}
+        # 接口的成交和活动里的市场，加上只在补回的事件（拆分、赎回、转入）里出现过的
+        mine = ("SELECT condition_id FROM fact_trades WHERE query_wallet = ? UNION SELECT condition_id FROM fact_activity WHERE "
+                "query_wallet = ? UNION SELECT condition_id FROM chain_extra_events WHERE wallet IN (SELECT UNNEST(?))")
+        params = [query_wallet, query_wallet, proxy_wallets(storage, query_wallet), query_wallet]
         for r in storage.dicts(
                 "SELECT condition_id, slug, event_slug, neg_risk, closed, closed_time, end_date, clob_token_ids_json, "
-                "timeframe FROM dim_markets WHERE condition_id IN (SELECT DISTINCT condition_id FROM fact_trades "
-                "WHERE query_wallet = ? UNION SELECT DISTINCT condition_id FROM fact_activity WHERE query_wallet = ?) "
-                "OR event_slug IN (SELECT DISTINCT event_slug FROM fact_activity WHERE query_wallet = ? AND "
-                "type = 'CONVERSION')", [query_wallet, query_wallet, query_wallet]):
+                f"timeframe FROM dim_markets WHERE condition_id IN ({mine}) OR event_slug IN (SELECT DISTINCT event_slug FROM "
+                "fact_activity WHERE query_wallet = ? AND type = 'CONVERSION')", params):
             cid = r["condition_id"]
             self.info[cid] = r
             self.cond_tokens[cid] = [str(t) for t in json.loads(r["clob_token_ids_json"] or "[]")]
@@ -55,11 +62,8 @@ class MarketMeta:
                 self.neg_risk.add(cid)
         for r in storage.dicts(
                 "SELECT t.token_id, t.condition_id, t.outcome_index, t.outcome, t.resolved, t.final_price "
-                "FROM dim_tokens t WHERE t.condition_id IN (SELECT DISTINCT condition_id FROM fact_trades WHERE "
-                "query_wallet = ? UNION SELECT DISTINCT condition_id FROM fact_activity WHERE query_wallet = ? UNION "
-                "SELECT condition_id FROM dim_markets WHERE event_slug IN (SELECT DISTINCT event_slug FROM "
-                "fact_activity WHERE query_wallet = ? AND type = 'CONVERSION'))",
-                [query_wallet, query_wallet, query_wallet]):
+                f"FROM dim_tokens t WHERE t.condition_id IN ({mine} UNION SELECT condition_id FROM dim_markets WHERE event_slug IN "
+                "(SELECT DISTINCT event_slug FROM fact_activity WHERE query_wallet = ? AND type = 'CONVERSION'))", params):
             self.token_info[r["token_id"]] = r
             if r["resolved"] and r["final_price"] is not None:
                 self.final[r["token_id"]] = r["final_price"]
@@ -83,6 +87,17 @@ class MarketMeta:
                 self.pos_as_of[tok] = r["snapshot_at_utc"]
         self.pos_slug = {r[0]: (r[1], r[2], r[3]) for r in storage.rows(
             "SELECT token_id, slug, event_slug, outcome FROM api_positions WHERE wallet = ?", [query_wallet])}
+        # Gamma 查不到的市场：名字用成交和活动接口自己带的，与筛选认周期用的是同一个（screening.timeframe_markets）
+        for cid, tok, slug, ev_slug, outcome in storage.rows(
+                "SELECT x.condition_id, x.token_id, MIN(NULLIF(x.slug, '')), MIN(NULLIF(x.event_slug, '')), MIN(x.outcome) FROM ("
+                "SELECT condition_id, token_id, slug, event_slug, outcome FROM fact_trades WHERE query_wallet = ? UNION ALL "
+                "SELECT condition_id, token_id, slug, event_slug, NULL FROM fact_activity WHERE query_wallet = ? AND type <> 'CONVERSION'"
+                ") x WHERE x.condition_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dim_markets m WHERE m.condition_id = "
+                "x.condition_id) GROUP BY 1, 2 ORDER BY 1, 2", [query_wallet, query_wallet]):
+            name = self.info.setdefault(cid, {"slug": None, "event_slug": None})
+            name["slug"], name["event_slug"] = name["slug"] or slug, name["event_slug"] or ev_slug
+            if tok:       # 不写条件编号：链上补回、不知道是哪个市场的成交单独成一本账，不能因此挂到这个市场上
+                self.token_info.setdefault(tok, {"token_id": tok, "outcome": outcome})
 
     def batch_key(self, cid: str | None) -> str:
         if not cid:
@@ -106,8 +121,10 @@ class MarketMeta:
 
 
 def _events_for(storage: Storage, query_wallet: str, wallet: str, cids: list[str] | None, meta: MarketMeta,
-                overrides: dict[str, dict], conv_legs: dict[str, list]) -> list[Event]:
-    """读出一批市场（cids=None 表示没有市场的事件）的全部事件。"""
+                overrides: dict[str, dict], conv_legs: dict[str, list], listed: set[tuple[str, str]],
+                outdated: set[tuple[str, str, str]]) -> list[Event]:
+    """读出一批市场（cids=None 表示没有市场的事件）的全部事件。listed：从链上补回之后，接口又列出来了的交易。outdated：接口的行后来
+    变了、不再有效的调整。"""
     ev: list[Event] = []
     if cids is None:
         # 没有条件编号的行：充值、提现、奖励，以及从链上补回、但查不到所属市场的成交
@@ -171,8 +188,12 @@ def _events_for(storage: Storage, query_wallet: str, wallet: str, cids: list[str
         else:
             ev.append(Event(kind="UNKNOWN", usdc=usdc, **base))
     for r in storage.dicts(
-            f"SELECT * FROM chain_extra_events WHERE wallet = ? AND kind NOT IN ('FILL', 'OVERRIDE', 'CONVERSION_LEG') "
-            f"AND {where_x}", [wallet] + params):
+            f"SELECT * FROM chain_extra_events WHERE wallet = ? AND kind NOT IN ('FILL', 'OVERRIDE', 'CONVERSION_LEG', "
+            f"{VERDICTS}) AND {where_x}", [wallet] + params):
+        if (wallet, r["tx_hash"]) in listed and not beside_api_rows(r["kind"], r["log_index"]):
+            continue                                        # 接口的行已经入账，同一笔不能算两次
+        if (wallet, r["tx_hash"], r["api_rows"]) in outdated:
+            continue
         base = dict(ts=r["ts"], tx=r["tx_hash"], cid=r["condition_id"] or None, token=r["token_id"] or None,
                     subtype=f"{r['kind']}:chain", ref=f"chain:{r['tx_hash']}:{r['log_index']}",
                     flags="from_chain", seq=r["log_index"] or 0)
@@ -181,10 +202,8 @@ def _events_for(storage: Storage, query_wallet: str, wallet: str, cids: list[str
             ev.append(Event(kind="ERC20_TRANSFER", usdc=abs(amt), sign=1 if r["side"] == "IN" else -1, **base))
         elif r["kind"] == "COMMISSION":
             ev.append(Event(kind="FEE", usdc=abs(amt), **base))
-        elif r["kind"] == "SPLIT":
-            ev.append(Event(kind="CTF_SPLIT", qty=shares, usdc=abs(amt), **{**base, "token": None}))
-        elif r["kind"] == "MERGE":
-            ev.append(Event(kind="CTF_MERGE", qty=shares, usdc=abs(amt), **{**base, "token": None}))
+        elif r["kind"] in ("SPLIT", "MERGE"):                # 有代币编号的：那时没有市场的元数据，两个代币各记一行，成本各一半
+            ev.append(Event(kind="CTF_" + r["kind"], qty=shares, usdc=abs(amt), **base))
         elif r["kind"] == "REDEEM":
             ev.append(Event(kind="CTF_REDEEM", qty=shares, usdc=abs(amt), **base))
         elif r["kind"] == "ERC1155_TRANSFER":
@@ -204,12 +223,31 @@ def _combo_extra_redeems(storage: Storage, query_wallet: str, wallet: str) -> li
                   flags="from_combo_feed") for r in rows]
 
 
+def _dropped_anomalies(storage: Storage, query_wallet: str) -> list[dict]:
+    """按链上回执剔除的接口行，每行一条记录（级别 info）：不入账，但看得见剔除了什么、凭什么。"""
+    return [{"wallet": query_wallet, "kind": "api_duplicate" if r["kind"] == DUPLICATE else "api_not_onchain",
+             "severity": "info", "condition_id": r["condition_id"], "token_id": r["token_id"], "tx_hash": r["tx_hash"],
+             "ts": r["ts"], "amount": r["usdc"],
+             "detail": f"没有入账的一行：{r['side'] if r['type'] == 'TRADE' else r['type']} {r['size']} 份，{r['usdc']} USDC，"
+                       f"接口给的时刻 {r['ts']}。{r['note']}"}
+            for r in dropped_rows(api_verdicts(storage, query_wallet))]
+
+
+def _outdated(storage: Storage, query_wallet: str) -> set[tuple[str, str, str]]:
+    """差额调整和另付的佣金是对着接口当时那几行算的（指纹在 api_rows 里）：行后来变了的，(钱包, 交易, 指纹)。"""
+    saved = storage.rows("SELECT DISTINCT wallet, tx_hash, api_rows FROM chain_extra_events WHERE api_rows IS NOT NULL AND wallet IN "
+                         "(SELECT UNNEST(?))", [proxy_wallets(storage, query_wallet)])
+    now = api_rows_of(storage, query_wallet, (tx for _, tx, _ in saved)) if saved else {}
+    return {(w, tx, mark) for w, tx, mark in saved if rows_mark(now.get((w, tx), [])) != mark}
+
+
 def build_ledger(storage: Storage, cfg: Config, query_wallet: str, run_id: str, mark_fn: MarkFn | None = None,
                  window_only: bool = False) -> dict[str, Any]:
     """重建账本和盈亏。mark_fn(token_id) -> (价格, 来源)：未结算持仓的第二、三层取价（可不提供）。
     返回汇总（同时写进 wallet_summary）。window_only=True 时只生成账本和持仓变化，不给出全历史盈亏。"""
     for tbl in DERIVED:
         storage.execute(f"DELETE FROM {tbl} WHERE wallet = ?", [query_wallet])
+    name_events(storage, query_wallet)
     meta = MarketMeta(storage, query_wallet)
     dust = dec(cfg.get("pnl.dust_shares", "0.000001"))
     batch_n = int(cfg.get("storage.ledger_batch_markets", 500))
@@ -221,6 +259,12 @@ def build_ledger(storage: Storage, cfg: Config, query_wallet: str, run_id: str, 
         conv[r["tx_hash"]].append({"token_id": r["token_id"], "shares": r["token_amount"] or D0,
                                    "cash": r["usdc_amount"] or D0})
     conv_legs: dict[str, list] = dict(conv)
+    listed = set(storage.rows(
+        "SELECT DISTINCT wallet, tx_hash FROM (SELECT wallet, tx_hash FROM fact_activity WHERE query_wallet = ? UNION ALL SELECT "
+        "wallet, tx_hash FROM fact_trades WHERE query_wallet = ? AND source <> 'chain') WHERE tx_hash IN (SELECT tx_hash FROM "
+        f"chain_extra_events WHERE kind NOT IN ('FILL', 'OVERRIDE', 'CONVERSION_LEG', 'FEE_FIX', {VERDICTS}))",
+        [query_wallet, query_wallet]))
+    outdated = _outdated(storage, query_wallet)
     api_gap = {r[0] for r in storage.rows("SELECT DISTINCT condition_id FROM api_gaps WHERE wallet = ?",
                                           [query_wallet])}
 
@@ -237,7 +281,7 @@ def build_ledger(storage: Storage, cfg: Config, query_wallet: str, run_id: str, 
             "SELECT DISTINCT condition_id FROM (SELECT condition_id FROM fact_trades WHERE query_wallet = ? AND "
             "wallet = ? UNION SELECT condition_id FROM fact_activity WHERE query_wallet = ? AND wallet = ? UNION "
             "SELECT condition_id FROM chain_extra_events WHERE wallet = ? AND kind NOT IN ('OVERRIDE', "
-            "'CONVERSION_LEG')) WHERE condition_id IS NOT NULL AND condition_id <> ''",
+            f"'CONVERSION_LEG', {VERDICTS})) WHERE condition_id IS NOT NULL AND condition_id <> ''",
             [query_wallet, wallet, query_wallet, wallet, wallet])]
         groups: dict[str, list[str]] = defaultdict(list)
         for c in cids:
@@ -257,7 +301,7 @@ def build_ledger(storage: Storage, cfg: Config, query_wallet: str, run_id: str, 
         if orphan:                    # 只在组合投注接口里出现过的条件编号：单独一批，免得被漏掉
             batches.append(orphan)
         for bi, batch in enumerate(batches):
-            events = _events_for(storage, query_wallet, wallet, batch, meta, overrides, conv_legs)
+            events = _events_for(storage, query_wallet, wallet, batch, meta, overrides, conv_legs, listed, outdated)
             if batch is not None:
                 bset = set(batch)
                 events += [e for e in combo_extra if e.cid in bset]
@@ -273,7 +317,8 @@ def build_ledger(storage: Storage, cfg: Config, query_wallet: str, run_id: str, 
                 if not cond_tokens.get(c):
                     cond_tokens[c] = seen.get(c, [])
             # 只拉了时间窗口时不推断“未列出的拆分”：窗口之前取得的份额本来就不在账本里，不是接口漏了拆分
-            res = run_ledger(events, cond_tokens, neg_risk=meta.neg_risk, dust=dust, infer_splits=not window_only)
+            res = run_ledger(events, cond_tokens, neg_risk=meta.neg_risk, dust=dust, infer_splits=not window_only,
+                             final=meta.final)
             _write_batch(storage, query_wallet, wallet, res, meta, seq_base, dust, mark_fn, tot, cnt, hold,
                          mark_rows, api_gap, window_only)
             seq_base += len(res.rows) + 1
@@ -281,6 +326,7 @@ def build_ledger(storage: Storage, cfg: Config, query_wallet: str, run_id: str, 
                 tot[k] += v
             for k, v in res.counts.items():
                 cnt[k] += v
+    storage.insert_rows("anomalies_full", _dropped_anomalies(storage, query_wallet))
     _renumber(storage, query_wallet)
     if mark_rows:
         storage.execute("DELETE FROM mark_prices WHERE wallet = ?", [query_wallet])
@@ -323,6 +369,14 @@ def _write_batch(storage: Storage, qw: str, wallet: str, res, meta: MarketMeta, 
     anomalies = [{**a, "wallet": qw} for a in res.anomalies if not (a["kind"] == "negative_position"
                                                                    and a["condition_id"] in api_gap)]
     cnt["negative_position_in_scope"] += sum(1 for a in anomalies if a["kind"] == "negative_position")
+    if window_only:
+        # 只拉了时间窗口：卖出、赎回的份额账上没有，是因为它们在窗口之前买入。这是预期现象，不是数据缺口，
+        # 所以类型和级别都换掉（全历史模式不变）。汇总里的 negative_positions 仍然照数，自检的判断也不变。
+        for a in anomalies:
+            if a["kind"] == "negative_position":
+                a.update(kind=WINDOW_ANOMALY, severity="info",
+                         detail=str(a["detail"]).split("（")[0] + "。" + WINDOW_ANOMALY_NOTE)
+                cnt["position_opened_before_window"] += 1
     decomp = []
     settle: dict[str, dict] = {}
     for tok, book in res.books.items():
@@ -410,14 +464,16 @@ def _renumber(storage: Storage, qw: str) -> None:
     """生成带成本的持仓变化表。账本的 seq 是每一行的唯一编号（同一个市场内按事件先后递增）；
     整个钱包按时间排序用 (ts, seq)。不在这里给百万行重新编号：那需要整表重写，内存和时间都不值得。"""
     with storage.lock:
-        # 带成本的持仓变化：累计的净买入成本（FIFO 口径的剩余成本 = 取得成本 - 已平掉部分的成本）
+        # 带成本的持仓变化：累计的净买入成本（FIFO 口径的剩余成本 = 取得成本 - 已平掉部分的成本）。
+        # 转换没有现金记在代币上：带走、带来的成本是 份额 × 这一行的 price（每份成本）
+        cost = ("SUM(CASE WHEN event_type = 'CONVERSION' THEN share_delta * COALESCE(price, 0) "
+                "WHEN share_delta > 0 THEN -cash_delta ELSE -(cash_delta - realized_fifo) END) OVER w")
         storage.execute(
-            "INSERT INTO positions_event_driven_costed SELECT timestamp_utc, wallet, token_id, condition_id, "
-            "share_delta, position_after, "
-            "SUM(CASE WHEN share_delta > 0 THEN -cash_delta ELSE -(cash_delta - realized_fifo) END) OVER w, "
-            "CASE WHEN position_after > 0 THEN SUM(CASE WHEN share_delta > 0 THEN -cash_delta ELSE "
-            "-(cash_delta - realized_fifo) END) OVER w / position_after ELSE NULL END, "
-            "realized_fifo, event_type, seq FROM ledger_full WHERE wallet = ? AND token_id IS NOT NULL AND "
+            # 转换那一行的 condition_id 是事件编号：按代币查它自己的市场，查不到的才用账本里的
+            "INSERT INTO positions_event_driven_costed SELECT timestamp_utc, wallet, token_id, COALESCE((SELECT d.condition_id FROM "
+            "dim_tokens d WHERE d.token_id = ledger_full.token_id), condition_id), "
+            f"share_delta, position_after, {cost}, CASE WHEN position_after > 0 THEN {cost} / position_after ELSE NULL "
+            "END, realized_fifo, event_type, seq FROM ledger_full WHERE wallet = ? AND token_id IS NOT NULL AND "
             "share_delta <> 0 WINDOW w AS (PARTITION BY token_id ORDER BY ts, seq)", [qw])
 
 
@@ -425,7 +481,8 @@ def _daily_tables(storage: Storage, qw: str, dust: Decimal) -> None:
     with storage.lock:
         storage.execute(
             "INSERT INTO positions_snapshot_daily "
-            "WITH last AS (SELECT token_id, condition_id, CAST(as_of_timestamp_utc AS DATE) AS d, "
+            # 不按 condition_id 分组：查不到市场的代币，转换那一行仍是事件编号，同一天会分成两行，取到哪一行不一定
+            "WITH last AS (SELECT token_id, arg_max(condition_id, seq) AS condition_id, CAST(as_of_timestamp_utc AS DATE) AS d, "
             "  arg_max(position_size, seq) AS pos, arg_max(avg_cost_usdc, seq) AS avg_cost "
             "  FROM positions_event_driven_costed WHERE wallet = ? GROUP BY ALL), "
             "b AS (SELECT MIN(d) AS d0, MAX(d) AS d1 FROM last), "
@@ -497,7 +554,8 @@ def _summarize(storage: Storage, qw: str, tot, cnt, window_only: bool) -> dict[s
         "trading_cash": q6(trading_cash), "identity_diff": q6(identity_diff),
         "price_missing_positions": cnt["price_missing"], "price_missing_cost": q6(tot["price_missing_cost"]),
         "negative_positions": cnt["negative_position"], "negative_positions_in_scope":
-            cnt["negative_position_in_scope"], "unknown_events": cnt["unknown"],
+            cnt["negative_position_in_scope"], "positions_opened_before_window": cnt["position_opened_before_window"],
+        "unknown_events": cnt["unknown"],
         "conversions": cnt["conversions"], "redeems": cnt["redeems"],
         "inferred_splits": storage.count("anomalies_full", "wallet = ? AND kind = 'inferred_split'", [qw]),
         "self_checks": checks, "self_check_passed": all(checks.values()),

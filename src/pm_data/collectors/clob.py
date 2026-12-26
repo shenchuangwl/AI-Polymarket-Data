@@ -39,13 +39,16 @@ class ClobCollector:
         return None
 
     def last_trade_price(self, token_id: str) -> Decimal | None:
+        """最近一次成交的价格。从来没有成交过的代币，接口照样答 200：{"price": "0.5", "side": ""}——方向是空的，这个 0.5 是默认值，
+        不是价格（2026-12-25 实测），返回 None。"""
         try:
             res = self.client.get(self.ep("/last-trade-price"), {"token_id": token_id})
         except HttpError as exc:
             if exc.status_code in (400, 404):
                 return None
             raise
-        return dec((res.payload or {}).get("price"))
+        last = res.payload or {}
+        return dec(last.get("price")) if last.get("side") else None
 
     def mark(self, token_id: str) -> tuple[Decimal | None, str]:
         """(价格, 来源)：先中间价，再最近成交价。"""

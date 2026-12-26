@@ -23,6 +23,17 @@ except ImportError:  # pragma: no cover
 ENV_KEYS = ("POLYGON_RPC_URL", "ETHERSCAN_API_KEY", "PM_DATA_DIR")
 
 
+def unreadable(exc: Exception) -> str:
+    """读不出用户给的文件时，给用户看的原因。"""
+    known = {FileNotFoundError: "没有这个文件", IsADirectoryError: "这是一个目录，不是文件", PermissionError: "没有读取权限",
+             UnicodeDecodeError: "不是 UTF-8 编码的文本"}
+    return known.get(type(exc)) or getattr(exc, "strerror", None) or type(exc).__name__
+
+
+class ConfigError(ValueError):
+    """配置里的值写错了。"""
+
+
 def default_text(name: str) -> str:
     """包内 defaults/ 下的文件内容。"""
     return resources.files("pm_data").joinpath("defaults", name).read_text(encoding="utf-8")
@@ -55,6 +66,7 @@ class Config:
         self.data = data
         self.path = path
         self._data_dir = Path(data_dir) if data_dir else None
+        self.unknown: list[str] = []              # 用户文件里不认识的键（完整路径）：写错了的话，等于没有写
 
     def get(self, dotted: str, default: Any = None) -> Any:
         cur: Any = self.data
@@ -107,6 +119,32 @@ class Config:
         return str(self.get(f"chain.contracts.{name}", "")).lower()
 
 
+# 这几张表的键由使用者自己起名（地址、费率名、合约名），多出来的不是写错；screen.presets 里可以加自己的预设，预设里的键照样查
+OPEN_TABLES = {"chain.recover.reward_senders", "chain.contracts", "fees.rate_terms", "fees.reference_terms", "screen.presets"}
+
+
+# 这几张列表里每一项能写的键（默认配置里不一定都写出来）
+LIST_KEYS = {"chain.logs_scan.nodes": {"url", "env", "max_span"},
+             "chain.api_gaps": {"name", "start", "end", "from_block", "to_block", "exchange", "topic"},
+             "schedule.jobs": {"name", "every_minutes", "at", "command"}}
+
+
+def unknown_keys(mine: dict, base: dict, path: str = "") -> list[str]:
+    """用户文件里、默认配置没有的键，写出完整路径；列表里的写成 名字[第几项].键。"""
+    out = []
+    if path == "screen.presets":                          # 各个预设能写的键一样，默认配置里没有都写出来
+        base = dict.fromkeys(mine, {k: v for p in base.values() for k, v in p.items()})
+    for k, v in mine.items():
+        here = f"{path}.{k}" if path else str(k)
+        if k not in base:
+            out += [here] if path not in OPEN_TABLES else []
+        elif isinstance(v, dict) and isinstance(base[k], dict):
+            out += unknown_keys(v, base[k], here)
+        elif here in LIST_KEYS and isinstance(v, list):
+            out += [f"{here}[{i}].{x}" for i, it in enumerate(v, 1) if isinstance(it, dict) for x in it if x not in LIST_KEYS[here]]
+    return out
+
+
 def load_config(path: str | Path | None = None, env_file: str | Path | None = None,
                 data_dir: str | Path | None = None) -> Config:
     """默认配置 +（可选）用户文件。环境变量 PM_DATA_CONFIG 也可以指定用户文件。"""
@@ -116,9 +154,25 @@ def load_config(path: str | Path | None = None, env_file: str | Path | None = No
             load_dotenv(env_path, override=False)
     data = yaml.safe_load(default_text("config.yaml")) or {}
     user = path or os.environ.get("PM_DATA_CONFIG")
-    cfg_path = None
+    cfg_path, unknown = None, []
     if user:
         cfg_path = Path(user)
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            data = _merge(data, yaml.safe_load(fh) or {})
-    return Config(data, cfg_path.resolve() if cfg_path else None, data_dir)
+        try:
+            mine = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"读不出配置文件 {user}：{unreadable(exc)}") from exc
+        except yaml.YAMLError as exc:
+            where = getattr(exc, "problem_mark", None)
+            raise ConfigError(f"配置文件 {user} 不是正确的 YAML" + (f"（第 {where.line + 1} 行附近）" if where else "")) from exc
+        if not isinstance(mine, dict):
+            raise ConfigError(f"配置文件 {user} 的内容应当是“键: 值”，只写要改的键（可以参考 config/config.example.yaml）")
+        unknown = sorted(unknown_keys(mine, data))
+        data = _merge(data, mine)
+    cfg = Config(data, cfg_path.resolve() if cfg_path else None, data_dir)
+    cfg.unknown = unknown
+    digits = cfg.get("fees.fee_decimals")                  # 写错会让每一笔旧合约卖出的手续费都算错，而且不报错
+    if not (isinstance(digits, list) and len(digits) == 2 and all(type(n) is int and 0 <= n <= 6 for n in digits)
+            and digits[0] <= digits[1]):
+        raise ConfigError(f"配置 fees.fee_decimals 要写两个 0 到 6 的整数，依次是 fees.fee_decimals_change 之前、之后手续费保留的小数"
+                          f"位数，后一个不小于前一个，例如 [4, 5]（现在是 {digits!r}）")
+    return cfg

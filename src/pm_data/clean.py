@@ -75,6 +75,37 @@ def unix(v: Any) -> int | None:
     return int(dt.timestamp())
 
 
+# 官方统计（user-stats、user-pnl）里当数字用的字段：前一组是整数，后一组是金额和份额
+STATS_COUNTS = ("trades", "trade_count", "source_block")
+STATS_AMOUNTS = ("biggest_win", "volume", "volume_usdc", "fees_paid", "wallet_income", "taker_rebate", "maker_rebate",
+                 "unrealized_pnl", "position_pnl", "trade_pnl", "realized_pnl", "economic_pnl", "realized_combo_pnl",
+                 "realized_lp_pnl", "realized_market_pnl")
+
+
+def stats_numbers(d: dict) -> dict:
+    """官方统计的一层：字段在、值却不是数字（空字符串、"n/a"）的改成 None，后面就和没有给出一样处理，不会在取整、算时刻的
+    地方报错退出。截止时刻统一成 Unix 秒，笔数和区块号统一成整数。"""
+    out = dict(d)
+    for k in STATS_COUNTS:
+        n = dec(out.get(k))
+        if k in out:
+            out[k] = int(n) if n is not None and n == int(n) else None
+    for k in STATS_AMOUNTS:
+        if k in out and dec(out[k]) is None:
+            out[k] = None
+    if "timestamp" in out:
+        out["timestamp"] = unix(out["timestamp"])
+    return out
+
+
+def official_stats(data: dict) -> dict:
+    """/v2/user-stats 的 data -> 两层里的数字都确实是数字（见 stats_numbers）。"""
+    out = stats_numbers(data)
+    if "all_time_pnl" in out:
+        out["all_time_pnl"] = stats_numbers(out["all_time_pnl"]) if isinstance(out["all_time_pnl"], dict) else None
+    return out
+
+
 def ts_utc(ts: int | None) -> datetime | None:
     """Unix 秒 -> 不带时区的 UTC 时间（DuckDB 的 TIMESTAMP 列按 UTC 约定）。"""
     return None if ts is None else datetime.fromtimestamp(int(ts), tz=timezone.utc).replace(tzinfo=None)

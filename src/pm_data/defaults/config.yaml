@@ -10,14 +10,25 @@ apis:
     page_size: 1000            # 接口上限
     positions_page_size: 500   # /v2/positions 每页行数：超大钱包每页 1000 行会超过服务端超时（返回 503）
     positions_min_page_size: 50   # 某一页一直 503 时每页行数逐次减半、从头重翻，最低降到这里
+    # 已平的仓位（CLOSED）没取完就中断时，下一条命令从失败那一页接着取。前提是那次拉取开始得不超过这么久（秒；与下面的
+    # active_end_lag_seconds 相同：再早的几页可能比数据流还旧），这期间钱包没有新的活动、没平的仓位没有变化、其他数据流
+    # 没有重拉过；有一条不满足就从头取。没平的（OPEN）总是从第一页取：它按市值排，价格一动顺序就变，接着取会漏行
+    positions_resume_max_age_seconds: 600
     holders_pnl_limit: 100     # include_pnl=true 时的上限
     trade_filter_amount: "0.000001"   # filter_type=TOKENS 的最小值；默认 0.01 会隐去小额成交，传 0 也一样
     active_end_lag_seconds: 600        # 钱包仍在交易时，两个成交接口共用的 end = 现在 - 10 分钟
   gamma:
     base_url: "https://gamma-api.polymarket.com"
     condition_batch: 50        # 每批条件编号数；100 会在翻页时返回 414
+    threads: 4                 # 按条件编号补元数据时同时取几批（一个大钱包有几万个市场）；速率仍受 rate_limits.gamma 限制
+    token_batch: 40            # 按代币编号查市场时每批的个数（代币编号有 77 位，网址更长）
   clob:
     base_url: "https://clob.polymarket.com"
+  # 个人主页（公开页面）：chain-recover --page-fetch 读页面内嵌的统计数字，每次运行只发一次 GET。
+  # 这个页面只对浏览器的 User-Agent 返回完整内容。
+  profile_page:
+    base_url: "https://polymarket.com/profile"
+    user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 # 每 10 秒限额的一半（官方：Data API 总计 800，trades 300，positions/activity/prices-history 各 200；
 # Gamma 总计 4000，markets 300，events 500；CLOB 总计 9000，book 1500）
@@ -31,10 +42,17 @@ rate_limits:
   gamma:          {capacity: 15, refill_per_second: 15}
   clob:           {capacity: 20, refill_per_second: 20}
   rpc:            {capacity: 6,  refill_per_second: 6}
+  rpc_logs:       {capacity: 2,  refill_per_second: 2}    # 按钱包地址扫描日志：单次查询的范围大，放慢一些
+  profile_page:   {capacity: 1,  refill_per_second: 0.2}  # 个人主页：一次运行只取一次
+  # 区块浏览器账户接口：免费档上限每秒 3 次、每天 100,000 次。令牌桶一开始是满的，任意一秒内最多发出
+  # “capacity + refill_per_second”次，所以两者之和不能超过 3（这里是 1 + 2）。每天的上限靠分段和续传控制，
+  # 这里不计数。
+  etherscan:      {capacity: 1,  refill_per_second: 2}
 
 http:
   timeout_seconds: 30
-  max_retries: 10             # 503/429 连续出现时最多再试这么多次（退避 0.5、1、2、4… 秒，上限 30 秒）
+  max_retries: 10             # 503/429、连接失败连续出现时最多再试这么多次（退避 0.5、1、2、4… 秒，上限 30 秒）。
+                              # 成交和活动已经取到一部分时，一页重试 4 次仍失败就换一个新的查询，新查询的第一页仍重试这么多次
   backoff_base_seconds: 0.5
   backoff_max_seconds: 30
   jitter_fraction: 0.25
@@ -64,6 +82,78 @@ chain:
   history_call_urls: ["https://polygon.drpc.org"]
   getlogs_max_blocks: 100
   getlogs_pad_blocks: 8
+  # 链上重建（chain-recover）的免密钥来源：按“钱包地址出现在日志的索引主题里”扫描全部区块。
+  # nodes 按顺序使用；max_span 是一次查询的区块数上限（2026-12-25 实测：Tenderly 公共节点结果很少时一次可查 300 万块，
+  # 结果超过 20,000 条报错；每个 IP 的下载量上限 1 GB，用完后一律答 429，约一天恢复；drpc 免费档一次最多 100 块）。
+  # 要用自己的节点，在最前面加一项 {env: "POLYGON_RPC_URL", max_span: 2000}，地址从环境变量读，不写在这里（变量名可以
+  # 自己取，值不进日志和输出）。
+  logs_scan:
+    nodes:
+      - {url: "https://polygon.gateway.tenderly.co", max_span: 500000}
+      - {url: "https://polygon.drpc.org", max_span: 100}
+    start_block: 0             # 默认从创世块扫起；--from-block 可以指定更晚的起点
+    # 终点默认是最新区块减去这么多。每个扫描节点也只用到它自己的最新区块减去这么多：有的节点（实测 drpc）对超出自己
+    # 高度的范围不报错，只答一个空列表
+    confirmations: 64
+    timeout_seconds: 60
+    cross_check_windows: 12    # 在有日志的区块里抽这么多个窗口，向另一个节点查同样的条件
+    cross_check_span: 100
+    cross_check_seed: 20261224
+    # 单个节点对某一段只返回空列表（例如裁剪了历史的节点）时，上面的窗口发现不了。再做两件事：
+    cross_check_empty_windows: 6        # 抽这么多个本地没有日志的窗口去问另一个节点：它有、本地没有就是漏了
+    cross_check_first_log_segments: 4   # 比较“最早一条日志”：另一个节点查不了大范围时，起点之后和本地最早日志之前各查这么多段
+    # 节点报“范围太大、结果太多、超时”时把跨度减半；连续成功这么多段之后翻倍，最多回到该节点的 max_span。偶尔失败一次、
+    # 原样重试就成的，不打断“连续”
+    span_grow_after: 8
+    # 限流、5xx、连接错误按原跨度退避重试（退避参数用 http.*）；连续失败超过这么多次，减半再试一次，还不行才放弃这个节点。
+    # 减半成了、恢复到同样宽又这样失败一轮（这一段区块太密，或者节点把“范围太大”也报成 5xx），下一次再试那么宽之前要连续
+    # 成功的段数乘以 4：8 → 32 → 128 → …，最多 8 × 4^6；那么宽又成功过就回到 8。靠减半恢复过的节点再这样失败时，减半之后
+    # 重试次数重新数，不是只试一次。节点明说“范围太大”的跨度，这次运行不再试。
+    # null 是用 http.max_retries
+    transient_retries: null
+  # 链上重建的区块浏览器来源（Etherscan V2 账户接口，chainid 取上面的 chain_id）。密钥只从环境变量
+  # ETHERSCAN_API_KEY 读（可以写在当前目录的 .env 里），不写在这里。
+  etherscan:
+    base_url: "https://api.etherscan.io/v2/api"
+    block_span: 50000          # 每段多少个区块
+    page_size: 1000            # 免费档每次最多 1,000 行（2026-07-01 起），返回满这么多行说明被截断，对半拆开重取
+    # 已知的服务端单次上限。即使把 page_size 配得更大（付费档），返回的行数恰好等于其中一个时也按
+    # “可能被截断”处理，继续对半拆分；拆到单个区块仍然满就报错
+    server_row_caps: [1000, 10000]
+    probe_first_block: true    # 先问一次“最早的一行在哪个区块”，跳过前面空的区块；这次探测超时就从起点一段一段取
+    # 每个非空的段取完后再确认一次后面没有别的行（倒序问“取到的最后一个区块之外的下一行”在哪个区块）：还有没取到的行
+    # 就是被截断了，继续对半拆分；问不出来（超时）只拆开重取。服务端的单次上限再次下调时靠它发现；代价是每个非空段
+    # 多一次请求
+    confirm_last_row: true
+    # 区块浏览器来源要逐笔取回执。没有明确写 --source、只是因为配置了密钥才默认用它的时候，交易数超过这个数
+    # 就报参数错误：明确写 --source etherscan 继续，或用 --source rpc-logs
+    max_txs_default: 50000
+  # 链上重建给交易分类时用到的地址（都只用来分类，不影响金额和份额）
+  recover:
+    redeem_contracts: ["auto_redeemer"]     # 只做赎回的合约：份额转给它们，或它们发出提到钱包的事件，就是赎回
+    # 份额转进去就销毁的合约，加上零地址。合并和赎回都经过它们：有点名钱包的合并、赎回事件时以事件为准；第一版适配器（_v0）和
+    # 模块合约没有这样的事件，一个市场的两侧等量转出、现金正好是这个数量、那时市场还没有结算的是合并，其余的（包括只销毁输掉的
+    # 份额、没有现金）是赎回
+    burn_sinks: ["auto_redeemer", "ctf_collateral_adapter", "neg_risk_collateral_adapter", "ctf_collateral_adapter_v0",
+                 "neg_risk_collateral_adapter_v0", "neg_risk_adapter", "binary_module", "neg_risk_module",
+                 "combinatorial_module"]
+    # 付返佣、奖励、持仓利息的地址 -> 官方的类别名。链上只能按付款地址把它们和充值分开；不在这里的现金转入一律记成充值。
+    # 2026-12-25 由真实钱包得到：每个地址各取 5 个收款钱包，链上转账与官方活动记录逐笔对照，类别全部一致
+    reward_senders:
+      "0x520bf77d9d34c34a6a9723f50e1dcb887ed238c5": TAKER_REBATE
+      "0x3a9418b2651c8164db5ebc56f12008137865e0f7": MAKER_REBATE
+      "0xfdb1b8dc7f5789a0c9a398026585b8b10fba5507": MAKER_REBATE
+      "0x2c2795ea295d5eb51f9121b728ed2ea4e936a709": REWARD
+      "0xc288480574783bd7615170660d71753378159c47": REWARD
+      "0xdd8db71ce3be8d71ff148b2163d64da181a29e8b": REWARD
+      "0xf7cd89be08af4d4d6b1522852ced49fc10169f64": REWARD
+      "0x607c8c9866ef3b4665c5a384188706be738d8bf8": YIELD
+      "0xc536633ff12ee52e280b2af2594031060c5aaf41": YIELD
+    balance_batch: 200         # balanceOfBatch 每次最多查多少个代币
+    # 区块浏览器来源从回执里留哪些日志（内存里和 raw_chain_events.jsonl 里都一样）：
+    #   wallet  只留提到钱包的日志：钱包地址出现在 topics 里，或日志由钱包合约自己发出。重建只用得到这些
+    #   full    回执里的全部日志（同一笔交易里别人之间的转账和成交也留），体积大十几倍
+    raw_events: "wallet"
   contracts:
     ctf: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
     ctf_exchange_v2: "0xE111180000d2663C0091e4f400237545B87B996B"
@@ -80,6 +170,14 @@ chain:
     pusd: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
     usdc_e: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
     usdc_native: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+    # 份额转给下面这些合约后销毁，现金（pUSD）从零地址铸给钱包。前三个的名字取自官方文档
+    # https://docs.polymarket.com/resources/contract-addresses（2026-12-25 读取）；_v0 是 2026-04-28 切换当天用的第一版，
+    # 文档里已经没有，由链上合约代码和当天的赎回、合并、转换交易确认
+    auto_redeemer: "0xa1200000d0002264c9a1698e001292d00e1b00af"                   # 结算后自动赎回
+    ctf_collateral_adapter: "0xada100db00ca00073811820692005400218fce1f"          # 用户发起的合并、赎回
+    neg_risk_collateral_adapter: "0xada2005600dec949baf300f4c6120000bdb6eaab"     # 同上，多选一（neg risk）的市场
+    ctf_collateral_adapter_v0: "0xada100874d00e3331d00f2007a9c336a65009718"
+    neg_risk_collateral_adapter_v0: "0xada200001000ef00d07553cee7006808f895c6f1"
   cash_tokens: ["usdc_e", "pusd"]                 # 现金余额核对只加这两种；原生 USDC 要先换成 USDC.e 才能交易
   transfer_cash_tokens: ["usdc_e", "pusd", "usdc_native"]
   share_contracts: ["ctf", "position_manager"]
@@ -89,6 +187,21 @@ chain:
     erc20_transfer: "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
     erc1155_single: "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"
     erc1155_batch: "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+    # 以下由事件签名的 keccak256 算得（括号里是签名），链上重建用来给交易分类
+    erc20_approval: "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"            # Approval(address,address,uint256)
+    erc1155_approval_for_all: "0x17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31"  # ApprovalForAll(address,address,bool)
+    ctf_position_split: "0x2e6bb91f8cbcda0c93623c54d0403a43514fabc40084ec96b6d5379a74786298"        # PositionSplit(address,address,bytes32,bytes32,uint256[],uint256)
+    ctf_positions_merge: "0x6f13ca62553fcc2bcd2372180a43949c1e4cebba603901ede2f4e14f36b282ca"       # PositionsMerge(address,address,bytes32,bytes32,uint256[],uint256)
+    ctf_payout_redemption: "0x2682012a4a4f1973119f1c9b90745d1bd91fa2bab387344f044cb3586864d18d"     # PayoutRedemption(address,address,bytes32,bytes32,uint256[],uint256)
+    nr_position_split: "0xbbed930dbfb7907ae2d60ddf78345610214f26419a0128df39b6cc3d9e5df9b0"         # PositionSplit(address,bytes32,uint256)
+    nr_positions_merge: "0xba33ac50d8894676597e6e35dc09cff59854708b642cd069d21eb9c7ca072a04"        # PositionsMerge(address,bytes32,uint256)
+    nr_payout_redemption: "0x9140a6a270ef945260c03894b3c6b3b2695e9d5101feef0ff24fec960cfd3224"      # PayoutRedemption(address,bytes32,uint256[],uint256)
+    nr_positions_converted: "0xb03d19dddbc72a87e735ff0ea3b57bef133ebe44e1894284916a84044deb367e"    # PositionsConverted(address,bytes32,uint256,uint256)
+    positions_redeemed: "0x1daec0b1f629de29b749a189499f43104a80df46a9f34d9ccf73aa59b85fc0c0"        # PositionsRedeemed(address,bytes32,uint256[],uint256)
+    positions_merged: "0x08c15f31e413dbd9bbd3b4c01b191db840e1657ab4f8d1d7d448a9a5083ba255"          # PositionsMerged(address,bytes32,uint256)
+    orders_matched: "0x174b3811690657c217184f89418266767c87e4805d09680c39fc9c031c0cab7c"            # OrdersMatched(bytes32,address,uint8,uint256,uint256,uint256)
+    wrapped: "0xc00a5c84859ae82a7f5e6a2773283fb525335d5b3195f61174aa1ecc7e15dd84"                   # Wrapped(address,address,address,uint256)
+    unwrapped: "0x18b42b684d0b621cc609f4d888916e5ed9e934a476259ec1c11ec116f2b9aa7f"                 # Unwrapped(address,address,address,uint256)
   # 官方成交接口已知的空洞（UTC）：缺的是旧 CTF Exchange 合约上的成交。发现新的就加在这里。
   api_gaps:
     - {name: "2026-01-22", start: "2026-01-22T08:28:04Z", end: "2026-01-22T08:37:28Z", from_block: 81975257, to_block: 81975537, exchange: "ctf_exchange_v1", topic: "order_filled_v1"}
@@ -97,11 +210,16 @@ chain:
     points: 20                 # 首尾之外再均匀取多少组
     tolerance_usdc: "0.05"
     legacy_taker_sell_extra: "0.0001"   # 旧合约收费期每笔吃单卖出追加的容差
-    max_locate: 20             # 差额处处都有且多数是佣金时，抽这么多处定位后不再逐处处理
+    max_locate: 20             # 差额处处都有且多数是第三方应用的佣金时，抽这么多处定位后不再逐处处理
     max_locate_full: 400       # 逐处定位的上限
-  fee_fix_max_txs: 3000        # 手续费来源未知的成交，最多为这么多笔交易取回执
+  # 旧合约卖出的手续费，最多为这么多笔交易取回执：来源未知的一次；现金余额核对发现一笔记错时，同一个市场里其余的再一次
+  fee_fix_max_txs: 3000
   commission_scan:
-    max_usdc: "25"             # 不超过这个金额的 WITHDRAWAL 才逐笔核对收款地址
+    # 第三方应用在成交之后单独收的佣金都是小额，一笔超过这个金额（USDC）的不算。用在两处：
+    # - 现金余额核对找到的、接口没有列出的直接转出：同一个收款地址满 3 笔不超过它的，才归为佣金；超过的是直接转出
+    # - 接口记成 WITHDRAWAL 的：不超过它的才逐笔核对收款地址
+    # 在成交的同一笔交易里付给第三方的不看金额
+    max_usdc: "25"
     max_rows: 2500             # 小额提现超过这么多条就不逐笔核对
   sample: 60
 
@@ -110,6 +228,11 @@ fees:
   sell_times_price_from: "2026-01-08T01:04:00Z"   # 这段时间卖出手续费 = 份额 × 费率项 × p
   sell_times_price_to: "2026-03-31T04:28:00Z"
   v2_cutover: "2026-04-28T11:02:00Z"         # 新旧交易所合约的分界；之后手续费已含在 usdc_size 里
+  # 旧合约按费率表收的手续费向下截断（不是四舍五入）：下面这个时刻之前截到 4 位小数，之后 5 位。依据：4 个钱包 1,162 笔吃单卖出的链上
+  # 回执，除 1 笔标着收费、实际没有收的之外全部符合；切换时刻看的是链上手续费合约的全部事件：2026-03-06 11:14:51 之前收的都是
+  # 0.0001 的整数倍，11:17:21 起有 5 位小数的，两者之间没有收费的成交
+  fee_decimals: [4, 5]
+  fee_decimals_change: "2026-03-06T11:16:00Z"
   # 费率项由市场的 feeType 决定（q = p × (1 - p)）
   rate_terms:
     crypto_15_min: {coef: "0.25", power: 2}
@@ -134,17 +257,76 @@ reconcile:
   share_le_1_min: 0.95          # 差额 <= 1 USDC 的市场占比下限
   share_le_5_min: 0.999         # 差额 <= 5 USDC 的市场占比下限
   explain_top: 10
+  # 真实盈亏核对：官方按“整数截断的加权均价法”算盈亏，每笔成交带来一点取整偏差并逐笔累计。
+  # 链上精确值与官方盈亏的差额不超过“成交笔数 × 这个数”时，标“一致（差额在已解释的取整偏差之内）”
+  official_rounding_per_fill: "0.000005"
   explain_max_txs: 1500         # 一个市场的交易超过这个数就不逐笔取回执重算
+  # 真实盈亏核对的逐市场对比：链上已经清仓、官方逐市场记录却不相符的市场，不自动算“已解释”。
+  # 这类市场的差额绝对值合计超过 closed_market_diff_max_usdc，或个数超过 closed_market_diff_max_count 时，
+  # 结论降为“待人工复核”
+  closed_market_diff_max_usdc: 1.0
+  closed_market_diff_max_count: 5
+  # 真实盈亏核对：网页数字读取得早于“官方截止时刻或钱包最后一笔动资金的交易 + 这么多秒”、又与两边都不相等时，算过期
+  # （要重新读取），不算未解释的差异。官方统计每小时更新一次，所以留一小时余量
+  # 有上限：从读取之前这么多秒算起，链上要真的有能改变这个数的交易，差额也不能超过它们的现金与份额变动绝对值之和加未结算的
+  # 份额；没有这样的交易，或者差得更多，照样是未解释的差异
+  page_stale_grace_seconds: 3600
+  # 真实盈亏核对：官方统计的截止时刻比钱包最后一笔链上成交落后超过这么多秒时，数字对得上也只说明那时是对的，结论最多到
+  # “待人工复核”（退出码 3），稍后重新执行。官方统计平时每小时更新一次，默认留 6 小时
+  official_max_lag_seconds: 21600
 
 screen:
-  max_fills_full: 500000
-  leaderboard_top: 100
-  from_markets_top_wallets: 200
-  full_history_max_wallets: 15
-  target_selected: 5
+  max_fills_full: 500000        # 官方成交笔数超过它的钱包不拉全量：短周期预设改走近期窗口（见下面几项）
+  # 超大钱包的近期口径：按最近这么多天评估，与全历史口径分开列。统计的是“回合开始时刻
+  # 落在最近这么多天内”的该周期涨跌市场，这些市场的全部成交和结算都计入
+  large_wallet_recent_days: 30
+  # 拉取再往前多取这么多小时（预热期）。涨跌市场在回合开始前约 24 小时就接受下单（真实元数据里是提前 23.6–24 小时），
+  # 窗口里的回合可能在窗口起点之前就买入或拆分了：多取一段，成本才都在账本里。预热期里别的市场的成交不计入任何指标，
+  # 也不算进 recent_max_fills
+  recent_warmup_hours: 26
+  # 近期快速筛只淘汰最近窗口内没有成交、或官方曲线里有成交的天数明显不够的钱包（官方近期盈亏是全部市场的，不拿来
+  # 淘汰）；通过的全部做窗口拉取。
+  # 大于 0 时只取官方近期盈亏最高的这么多个，其余标“未评估”；官方数字用不了的钱包不参与截取，总是评估。0 表示不限
+  large_wallet_max: 0
+  # 防止失控的上限：窗口内成交超过它的钱包不评估（too_large_even_for_recent_window，不是不合格）。优先用官方近期成交
+  # 笔数预估，没有预估时边拉边数。实测拉取加构建约每千笔 1.7 秒（100 万笔约半小时）
+  recent_max_fills: 1500000
+  # 默认不缩短窗口：一律按满 large_wallet_recent_days 天评估。写上天数（例如 [25, 20]）才会在超过 recent_max_fills 时
+  # 依次缩短；缩短了的钱包在报告里单独成表，不与满窗口的混在一起计数。窗口都不能短于预设的 min_active_days_over 天：
+  # 再短就谁的活跃天数都不够，启动时会报参数错误
+  recent_shrink_days: []
+  # 官方每日曲线的第一个点晚于 窗口起点 + 这么多小时（钱包比窗口新，或接口只给了后半段）时，首尾两点相减不代表整个
+  # 窗口：不做减法，标 official_recent_series_short，窗口拉取照常做。真实的曲线第一个点通常比窗口起点晚 12–24 小时；
+  # 接口的 1m 是固定 30 天还是自然月没法确认，2 月之后可能只有 26–28 天，所以留到 84 小时
+  recent_series_grace_hours: 84
+  leaderboard_top: 100          # --leaderboard：官方 crypto 月榜和总榜各取前多少名
+  # 写一个金额（USDC）时，总榜一直往下翻到盈利低于它为止（至少仍取前 leaderboard_top 名，不设别的上限）；月榜是 30 天的盈亏，不按它
+  # 截。null：只取前 leaderboard_top 名。命令行的 --leaderboard-min-pnl 优先。2026-12-25 总榜第 100 名的盈利是 247,159，不低于
+  # 50,000 的有 784 个；每多一个候选，快速筛要多几十到上百次请求
+  leaderboard_min_pnl: null
+  from_markets_top_wallets: 300 # --from-markets：按这些市场里的成交额取前多少个钱包作候选。0 表示不限；
+                                # 命令行的 --top-wallets 优先
+  # --from-markets 怎样取市场：recent（最近结束的 N 个，只覆盖很少几个开始时刻）或 spread（最近
+  # market_sample_days 天里均匀取 N 个回合开始时刻，market_sample_coins 里的币种各取一样多；slug 由币种、周期和
+  # 开始时刻拼出来，那个回合没有开市就换相邻的回合，最多试 market_sample_tries 次）。预设里的 market_sample 优先，
+  # 命令行的 --market-sample 再优先。
+  market_sample: "recent"
+  market_sample_days: 30
+  market_sample_coins: ["btc", "eth", "sol", "xrp"]
+  market_sample_seed: 20261224  # 固定种子：同一天里重复执行取到同样的回合
+  market_sample_tries: 3
+  # 发现式筛选（候选来自市场或排行榜）的两个上限，0 表示不限。达到上限就停下来，没有轮到的标 full_history_not_run，
+  # 报告写明是哪个上限、还有几个没有评估、它们的官方盈利是多少
+  full_history_max_wallets: 25  # 最多对这么多个钱包拉全量（算完一个就清理，磁盘不受影响）
+  target_selected: 10           # 入选满这么多个就不再往下拉全量
   threads: 2                    # 快速筛的并发；持仓是重查询，开多了官方接口会返回 503
-  stopped_after_days: 7         # --as-of last-trade：最后一次成交距今不少于这么多天，才标“已停止交易”
+  # 连续这么多个钱包都连不上接口（不管跑到哪一步），或一开始就都以同一种异常失败：接口整体不可用，停下来，不把几百个
+  # 候选逐个试完（一个钱包重试完要两分多钟）。已有的结果照常写出，之后用 --resume 接着算。0 表示关掉
+  fail_fast_after: 8
+  stopped_after_days: 7         # 最后一次成交距今不少于这么多天，就标“已停止交易”（只作说明，不淘汰）
+  # 预设里以 min_ / max_ 开头的是硬性条件（不达标就淘汰）；以 risk_ 开头的是风险参考线（只标注、不淘汰）。
   presets:
+    # v2（默认）、v1：不分周期，看全部市场
     v2:
       window_days: 180
       min_window_days: 60
@@ -161,23 +343,36 @@ screen:
       min_active_days: 20
       min_markets: 3
       weights: {return_rate: 0.35, profit_factor: 0.25, stability: 0.15, risk_inverse: 0.15, capital_efficiency: 0.10}
+    # 短周期预设。硬性条件三条，全历史和近 30 天两种口径用同一套：该周期涨跌市场的
+    # 盈利、日均成交、活跃天数。取数：15 分钟每天“90 多笔”、5 分钟每天“250 多笔”，取 90 和 250 作下限（一天的回合数是 96 和
+    # 288）；活跃天数“大于”20 个，取 > 20。快速筛对后两条只用上界淘汰，说不准的留给第二步。
+    # 胜率和回撤都不淘汰，只用来标注风险；参考线是胜率 60%、回撤 20%。入选名单按盈利从高到低排，先按风险等级再按盈利的
+    # 名次另成一列（rank_by_risk）
     crypto15m:
       timeframe: "15m"
+      market_sample: "spread"
       window_days: 365
-      min_profit: 50000
-      min_daily_trades: 10
-      min_win_rate: 0.60
-      max_drawdown: 0.20
+      min_profit: 50000             # 盈利：窗口内该周期涨跌市场的盈利（USDC）不低于它
+      min_daily_trades: 90          # 日均成交不低于它：该周期市场的成交笔数 ÷ 有成交的天数
+      min_active_days_over: 20      # 活跃天数要“大于”它（20 天不够，21 天才行）：有该周期成交的 UTC 日数
+      risk_win_rate_below: 0.60     # 风险参考线：胜率低于它标 low_win_rate
+      risk_drawdown_above: 0.20     # 风险参考线：两种回撤任一高于它标 high_drawdown
+      risk_recent_profit_days: 90   # 最近这么多天该周期盈利不大于 0 标 no_profit_last_90d
+      risk_single_trade_share: 0.5  # 单次最大盈利占全部正盈利超过它标 single_trade_dominant
       extra_windows: [180, 90]
     crypto5m:
       timeframe: "5m"
+      market_sample: "spread"
       window_days: 365
       min_profit: 50000
-      min_daily_trades: 10
-      min_win_rate: 0.60
-      max_drawdown: 0.20
+      min_daily_trades: 250
+      min_active_days_over: 20
+      risk_win_rate_below: 0.60
+      risk_drawdown_above: 0.20
+      risk_recent_profit_days: 90
+      risk_single_trade_share: 0.5
       extra_windows: [180, 90]
-  drawdown_min_peak: 1000       # 峰值不到这个数的阶段只列回撤额、不算百分比
+  drawdown_min_peak: 1000       # “÷ 当时峰值”的回撤：峰值不到这个数的阶段只列回撤额、不算百分比
   coins: ["btc", "eth", "sol", "xrp", "doge", "bnb", "hype"]
 
 export:
