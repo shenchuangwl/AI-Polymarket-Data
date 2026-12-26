@@ -12,7 +12,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -25,9 +25,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: python -m pip install -e ".[test]" build
+        run: python -m pip install -e ".[test]" build pytest-xdist
       - name: Offline tests
-        run: python -m pytest
+        # 全套测试一个进程跑要半小时以上，按文件分到几个进程里并行跑
+        run: python -m pytest -n auto --dist loadfile
       - name: Secret and path scan
         run: python scripts/check_repo.py
       - name: Version consistency
